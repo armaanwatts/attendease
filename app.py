@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AttendEase hosted API: Flask + Neon PostgreSQL."""
-import hashlib,hmac,io,json,os,secrets,time,urllib.parse,re
+import hashlib,hmac,io,json,os,secrets,time,urllib.parse,re,threading
 from datetime import datetime
 from http import cookies
 from pathlib import Path
@@ -9,6 +9,8 @@ from psycopg.rows import dict_row
 from flask import Flask,request,Response
 ROOT=Path(__file__).resolve().parent
 app=Flask(__name__)
+_init_lock=threading.Lock()
+_initialized=False
 
 def now():return int(time.time())
 def pw_hash(p):
@@ -52,6 +54,14 @@ def init():
    if len(password)<16:raise RuntimeError('ADMIN_PASSWORD must have at least 16 characters')
    existing=c.execute('SELECT id FROM users WHERE email=%s',(email,)).fetchone()
    if not existing:c.execute("INSERT INTO users(name,email,password,role) VALUES(%s,%s,%s,'superadmin') ON CONFLICT(email) DO NOTHING",('Super Admin',email,pw_hash(password)))
+def ensure_initialized():
+ global _initialized
+ if _initialized:return
+ with _init_lock:
+  if not _initialized:
+   init()
+   _initialized=True
+
 class APIError(Exception):
  def __init__(self,message,code=400):self.message,self.code=message,code
 class Handler:
@@ -202,7 +212,9 @@ class Handler:
 @app.route('/api/<path:subpath>',methods=['GET','POST'])
 def entry(subpath=None):
  try:
-  init()
+  # Static pages and QR generation never need a database connection.
+  if request.path.startswith("/api/") and request.path != "/api/qr":
+   ensure_initialized()
   handler=Handler()
   if request.method=='POST':
    origin=request.headers.get('Origin')
