@@ -1156,7 +1156,13 @@ def publish_role(did:str,req:Request):
         d=one(c,'SELECT * FROM role_drafts WHERE id=?',(did,))
         if not d or d['status']!='pending':error('Draft not pending',404)
         user=require_workspace(req,c,d['workspace_id'],'roles.publish')
-        if user['id']==d['created_by']:
+        is_self_approval = user['id'] == d['created_by']
+        is_workspace_creator = bool(one(c, 'SELECT id FROM workspaces WHERE id=? AND owner_id=?',
+                                         (d['workspace_id'], user['id'])))
+        is_platform_superadmin = bool(one(c, "SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'",
+                                          (user['id'],)))
+        owner_superadmin_override = is_self_approval and is_workspace_creator and is_platform_superadmin
+        if is_self_approval and not owner_superadmin_override:
             error('Draft author cannot approve their own change',403)
         if d['role_id']:
             current=one(c,'SELECT version FROM custom_roles WHERE id=?',(d['role_id'],))
@@ -1170,7 +1176,9 @@ def publish_role(did:str,req:Request):
                       (rid,d['workspace_id'],d['name'],v,d['permissions'],now()))
         c.execute('INSERT INTO role_versions VALUES (?,?,?,?,?,?)',(uid(),rid,v,d['permissions'],user['id'],now()))
         c.execute('UPDATE role_drafts SET status=?,reviewed_by=? WHERE id=?',('published',user['id'],did))
-        audit(c,d['workspace_id'],user['id'],'role.published',{'role_id':rid,'version':v,'draft_id':did})
+        audit(c,d['workspace_id'],user['id'],'role.published',{'role_id':rid,'version':v,'draft_id':did,
+                                                                   'self_approved':is_self_approval,
+                                                                   'owner_superadmin_override':owner_superadmin_override})
         return {'role_id':rid,'version':v}
 
 
