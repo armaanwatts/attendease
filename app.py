@@ -77,6 +77,10 @@ def ensure_initialized():
 
 class APIError(Exception):
  def __init__(self,message,code=400):self.message,self.code=message,code
+def integer_field(data,name,default=0):
+ try:return int(data.get(name,default))
+ except (TypeError,ValueError,OverflowError):raise APIError('Invalid '+name.replace('_',' '),400)
+
 class Handler:
  def __init__(self): self.headers=request.headers; self.path=request.full_path
  def send(self,status=200,data=None,ctype='application/json',headers=None):
@@ -106,6 +110,7 @@ class Handler:
   return s
  def route(self,method):
   path=urllib.parse.urlparse(self.path).path
+  if method=='GET' and path=='/api/health':return self.send(data={'status':'ok','service':'attendease'})
   if method=='GET' and path in ('/','/checkin'):
    return self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   if method=='GET' and path=='/api/qr':
@@ -143,7 +148,11 @@ class Handler:
     if not st:raise APIError('Student ID is not enrolled in this class',403)
     # Atomic insert ensures a second scan cannot double-count attendance.
     new=c.execute("INSERT INTO attendance_v2(session_id,student_id,status,source,marked_ts) VALUES(%s,%s,'present','qr',%s) ON CONFLICT DO NOTHING RETURNING student_id",(ss['id'],st['id'],now())).fetchone()
-    return self.send(data={'ok':True,'already':not bool(new)})
+    if new:return self.send(data={'ok':True,'already':False,'status':'present'})
+    existing=row(c,'SELECT status FROM attendance_v2 WHERE session_id=%s AND student_id=%s',(ss['id'],st['id']))
+    if existing and existing['status']=='absent':
+     raise APIError('Your teacher has already marked this attendance as absent. Please contact your teacher.',409)
+    return self.send(data={'ok':True,'already':True,'status':existing['status'] if existing else 'present'})
    u=self.who(c, path!='/api/me')
    if path=='/api/me' and method=='GET':return self.send(data={'user':u})
    if path=='/api/auth/logout' and method=='POST':
@@ -155,7 +164,7 @@ class Handler:
     return self.send(data={'threshold':int(row(c,"SELECT value FROM app_settings WHERE key='threshold'")['value'])})
    if path=='/api/settings' and method=='POST':
     if u['role']!='superadmin':raise APIError('Admin required',403)
-    val=int(d.get('threshold',75))
+    val=integer_field(d,'threshold',75)
     if val<1 or val>100:raise APIError('Threshold must be 1–100%')
     c.execute("UPDATE app_settings SET value=%s WHERE key='threshold'",(str(val),))
     return self.send(data={'ok':True})
@@ -175,13 +184,14 @@ class Handler:
     return self.send(data={'classes':rows(c,'SELECT cl.*,u.name AS teacher_name FROM classes cl JOIN users u ON u.id=cl.teacher_id ORDER BY cl.id DESC')})
    if path=='/api/admin/classes' and method=='POST':
     if u['role']!='superadmin':raise APIError('Admin required',403)
-    tid=int(d.get('teacher_id',0));cid=int(d.get('class_id',0))
+    tid=integer_field(d,'teacher_id');cid=integer_field(d,'class_id')
     if not row(c,"SELECT id FROM users WHERE id=%s AND role='teacher'",(tid,)):raise APIError('Invalid teacher')
-    c.execute('UPDATE classes SET teacher_id=%s WHERE id=%s',(tid,cid))
+    changed=c.execute('UPDATE classes SET teacher_id=%s WHERE id=%s',(tid,cid))
+    if changed.rowcount==0:raise APIError('Class not found',404)
     return self.send(data={'ok':True})
    if path=='/api/classes' and method=='GET':
     if u['role']=='teacher':
-     data=rows(c,'SELECT cl.*, (SELECT count(*) FROM enrollments e WHERE e.class_id=cl.id) AS students FROM classes cl WHERE teacher_id=? ORDER BY id DESC',(u['id'],))
+     data=rows(c,'SELECT cl.*, (SELECT count(*) FROM class_students cs WHERE cs.class_id=cl.id) AS students FROM classes cl WHERE teacher_id=? ORDER BY id DESC',(u['id'],))
     else:data=rows(c,'SELECT cl.id,cl.name,cl.subject,cl.join_code FROM classes cl JOIN enrollments e ON e.class_id=cl.id WHERE e.student_id=? ORDER BY cl.id DESC',(u['id'],))
     return self.send(data={'classes':data})
    if path=='/api/classes' and method=='POST':
@@ -204,7 +214,7 @@ class Handler:
     if u['role']!='student':raise APIError('Student login required',403)
     token=str(d.get('token','')); s=row(c,'SELECT * FROM sessions WHERE token=?',(token,))
     if not s:raise APIError('Invalid attendance QR code',404)
-    if s['closed'] or now()>=s['expires_ts']:raise APIError('This five-minute QR session has expired',410)
+    if s['closed'] or now()>=s['expires_ts']:raise APIError('This QR session has expired',410)
     enrolled=row(c,'SELECT 1 AS yes FROM enrollments WHERE class_id=? AND student_id=?',(s['class_id'],u['id']))
     if not enrolled:raise APIError('You must join this class before checking in',403)
     old=row(c,'SELECT * FROM attendance WHERE session_id=? AND student_id=?',(s['id'],u['id']))
@@ -218,8 +228,8 @@ class Handler:
     self.teacher(u)
     return self.send(data={'entries':rows(c,'SELECT t.*,cl.name,cl.subject FROM timetable t JOIN classes cl ON cl.id=t.class_id WHERE cl.teacher_id=%s ORDER BY weekday,start_time',(u['id'],))})
    if path=='/api/timetable' and method=='POST':
-    self.teacher(u);cid=int(d.get('class_id',0));self.klass(c,u,cid)
-    weekday=int(d.get('weekday',0));tm=str(d.get('start_time',''))
+    self.teacher(u);cid=integer_field(d,'class_id');self.klass(c,u,cid)
+    weekday=integer_field(d,'weekday',0);tm=str(d.get('start_time',''))
     if weekday not in range(7) or not re.fullmatch(r'[0-2][0-9]:[0-5][0-9]',tm) or int(tm[:2])>23:raise APIError('Invalid timetable details')
     c.execute('INSERT INTO timetable(class_id,weekday,start_time,room) VALUES(%s,%s,%s,%s)',(cid,weekday,tm,str(d.get('room',''))[:60]))
     return self.send(201,{'ok':True})
@@ -228,7 +238,7 @@ class Handler:
     # Prevent simultaneously active sessions for same class
     active=row(c,'SELECT id FROM sessions WHERE class_id=? AND closed=0 AND expires_ts>?',(cid,now()))
     if active:raise APIError('An active QR session already exists for this class')
-    minutes=int(d.get('minutes',5))
+    minutes=integer_field(d,'minutes',5)
     if minutes<1 or minutes>15:raise APIError('QR duration must be 1–15 minutes')
     token=secrets.token_urlsafe(28);ts=now();label=str(d.get('lecture_label','')).strip()[:100]
     cur=c.execute('INSERT INTO sessions(class_id,token,start_ts,expires_ts,lecture_label) VALUES (%s,%s,%s,%s,%s) RETURNING id',(cid,token,ts,ts+minutes*60,label));new_id=cur.fetchone()['id']
@@ -242,6 +252,7 @@ class Handler:
      batch=d.get('students')
      if not isinstance(batch,list):batch=[d]
      if len(batch)>1000:raise APIError('Maximum 1000 students per upload')
+     if not all(isinstance(st,dict) for st in batch):raise APIError('Each student must be an object')
      saved=0
      for st in batch:
       code=str(st.get('student_id',st.get('student_code',''))).strip().upper()[:60]
@@ -268,7 +279,7 @@ class Handler:
     if len(parts)==5 and parts[4]=='audit' and method=='GET':
      return self.send(data={'history':rows(c,'SELECT al.*,u.name AS actor_name,sr.name AS student_name FROM attendance_audit al LEFT JOIN users u ON u.id=al.actor_id JOIN student_records sr ON sr.id=al.student_id WHERE al.session_id=%s ORDER BY al.id DESC LIMIT 200',(sid,))})
     if len(parts)==5 and parts[4]=='mark-v2' and method=='POST':
-     student=int(d.get('student_id',0));status=str(d.get('status',''))
+     student=integer_field(d,'student_id');status=str(d.get('status',''))
      if status not in ('present','absent','late'):raise APIError('Invalid attendance status')
      if not row(c,'SELECT 1 FROM class_students WHERE class_id=%s AND student_id=%s',(s['class_id'],student)):raise APIError('Student not enrolled',403)
      prev=row(c,'SELECT status FROM attendance_v2 WHERE session_id=%s AND student_id=%s',(sid,student))
@@ -276,7 +287,7 @@ class Handler:
      c.execute('INSERT INTO attendance_audit(session_id,student_id,actor_id,old_status,new_status,changed_ts,reason) VALUES(%s,%s,%s,%s,%s,%s,%s)',(sid,student,u['id'],prev['status'] if prev else None,status,now(),str(d.get('reason',''))[:250]))
      return self.send(data={'ok':True})
     if len(parts)==5 and parts[4]=='mark' and method=='POST':
-     student=int(d.get('student_id',0));status=d.get('status');
+     student=integer_field(d,'student_id');status=d.get('status');
      if status not in ('present','absent'):raise APIError('Choose present or absent')
      if not row(c,'SELECT 1 AS yes FROM enrollments WHERE class_id=? AND student_id=?',(s['class_id'],student)):raise APIError('Student not in this class')
      c.execute('INSERT INTO attendance(session_id,student_id,status,source,marked_ts) VALUES(?,?,?,?,?) ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,source=excluded.source,marked_ts=excluded.marked_ts',(sid,student,status,'manual',now()));c.commit()
@@ -309,7 +320,7 @@ class Handler:
 def entry(subpath=None):
  try:
   # Static pages and QR generation never need a database connection.
-  if request.path.startswith("/api/") and request.path != "/api/qr":
+  if request.path.startswith("/api/") and request.path not in ("/api/qr", "/api/health"):
    ensure_initialized()
   handler=Handler()
   if request.method=='POST':
