@@ -1,24 +1,19 @@
-# Non-demo release candidate. Requires a paid persistent disk and owner setup code.
-# Review pricing and infrastructure before approving this Blueprint.
+# Free web-tier trial with external persistent PostgreSQL (Neon free plan).
+# Never connect this to real student records before security review, MFA, and backups.
 services:
   - type: web
-    name: attendease-v2
+    name: attendease-v2-free
     runtime: python
-    plan: starter
+    plan: free
+    region: singapore
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --proxy-headers
     healthCheckPath: /api/health
-    disk:
-      name: attendance-records
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: ATTENDEASE_SECRET
         generateValue: true
-      - key: ATTENDEASE_DB
-        value: /var/data/attendease.sqlite3
       - key: ATTENDEASE_DEMO_SEED
         value: '0'
       - key: ATTENDEASE_PUBLIC_DEMO
@@ -29,9 +24,9 @@ services:
         value: '1'
       - key: ATTENDEASE_PRODUCTION
         value: '1'
-      - key: ATTENDEASE_PERSISTENT_STORAGE_CONFIRMED
-        value: '1'
       - key: ATTENDEASE_BOOTSTRAP_EMAIL
         value: Armaan.watts2007@gmail.com
+      - key: DATABASE_URL
+        sync: false
       - key: ATTENDEASE_BOOTSTRAP_CODE_SHA256
         sync: false

@@ -29,6 +29,8 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / 'web'
 DB_PATH = Path(os.environ.get('ATTENDEASE_DB', str(ROOT / 'attendease.sqlite3')))
+DATABASE_URL = os.environ.get('DATABASE_URL', '')
+AUDIT_ORDER = 'seq' if DATABASE_URL else 'rowid'
 SECRET_FILE = ROOT / '.local-secret'
 if os.environ.get('ATTENDEASE_SECRET'):
     APP_SECRET = os.environ['ATTENDEASE_SECRET'].encode()
@@ -56,8 +58,8 @@ if PRODUCTION:
         raise RuntimeError('Production requires a securely provisioned persistent application secret.')
     if not SECURE_COOKIE:
         raise RuntimeError('Production requires secure HTTPS session cookies.')
-    if os.environ.get('ATTENDEASE_PERSISTENT_STORAGE_CONFIRMED') != '1' or not str(DB_PATH).startswith('/var/data/'):
-        raise RuntimeError('Production startup blocked: attach a Render persistent disk at /var/data and configure the database path there.')
+    if not DATABASE_URL and (os.environ.get('ATTENDEASE_PERSISTENT_STORAGE_CONFIRMED') != '1' or not str(DB_PATH).startswith('/var/data/')):
+        raise RuntimeError('Production startup blocked: configure DATABASE_URL for PostgreSQL or attach a persistent disk at /var/data.')
 
 app = FastAPI(title='AttendEase 2.0', version='1.0.0-rc')
 app.mount('/static', StaticFiles(directory=WEB), name='static')
@@ -112,13 +114,57 @@ def check_password(password: str, stored: str) -> bool:
         return False
 
 
+class PostgresCompatibilityConnection:
+    """Small adapter for the SQLite-shaped query interface used by the app.
+
+    SQL values always go through bound parameters, not string interpolation.
+    SQLite remains available for tests and local development; hosted deployments
+    should use PostgreSQL for persistence across free-instance restarts.
+    """
+
+    def __init__(self, url):
+        import psycopg
+        from psycopg.rows import dict_row
+        # sslmode=require avoids leaking attendance records over plaintext links.
+        self._pg = psycopg.connect(url, connect_timeout=12, autocommit=True,
+                                   row_factory=dict_row, sslmode='require')
+
+    def execute(self, query, params=()):
+        import psycopg
+        sql = query.strip()
+        if sql.upper() == 'BEGIN IMMEDIATE':
+            sql = 'BEGIN'
+        if sql.upper().startswith('INSERT OR IGNORE INTO'):
+            sql = re.sub(r'^INSERT\s+OR\s+IGNORE\s+INTO', 'INSERT INTO', sql, flags=re.IGNORECASE)
+            sql += ' ON CONFLICT DO NOTHING'
+        sql = sql.replace('?', '%s')
+        try:
+            return self._pg.execute(sql, tuple(params))
+        except psycopg.errors.UniqueViolation as exc:
+            raise sqlite3.IntegrityError('Record already exists') from exc
+
+    def executescript(self, script):
+        for statement in script.split(';'):
+            sql = statement.strip()
+            if not sql or sql.upper().startswith('PRAGMA'):
+                continue
+            self.execute(sql)
+        self.execute('ALTER TABLE audits ADD COLUMN IF NOT EXISTS seq BIGSERIAL')
+
+    def close(self):
+        self._pg.close()
+
+
 @contextmanager
 def db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('PRAGMA busy_timeout=10000')
+    if DATABASE_URL:
+        conn = PostgresCompatibilityConnection(DATABASE_URL)
+    else:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys = ON')
+        conn.execute('PRAGMA busy_timeout=10000')
     try:
         yield conn
     finally:
@@ -244,13 +290,13 @@ def init_db():
 
 
 def audit(c, wid: str, actor: str | None, event: str, payload: dict):
-    prev = one(c, 'SELECT hash FROM audits WHERE workspace_id=? ORDER BY rowid DESC LIMIT 1', (wid,))
+    prev = one(c, f'SELECT hash FROM audits WHERE workspace_id=? ORDER BY {AUDIT_ORDER} DESC LIMIT 1', (wid,))
     prev_hash = prev['hash'] if prev else 'genesis'
     aid = uid()
     created = now()
     serialized = json.dumps(payload, sort_keys=True, separators=(',', ':'))
     digest = hmac.new(APP_SECRET, f'{prev_hash}|{aid}|{wid}|{actor}|{event}|{serialized}|{created}'.encode(), hashlib.sha256).hexdigest()
-    c.execute('INSERT INTO audits VALUES (?,?,?,?,?,?,?,?)', (aid, wid, actor, event, serialized, created, prev_hash, digest))
+    c.execute('INSERT INTO audits (id,workspace_id,actor_id,event,payload,created_at,prev_hash,hash) VALUES (?,?,?,?,?,?,?,?)', (aid, wid, actor, event, serialized, created, prev_hash, digest))
 
 
 def seed(c):
@@ -1154,9 +1200,9 @@ async def assign_role(wid:str,req:Request):
 def audit_list(wid:str,req:Request):
     with db() as c:
         require_workspace(req,c,wid,'workspace.manage')
-        return rows(c,'''SELECT a.id,a.event,a.payload,a.created_at,u.name actor FROM audits a
+        return rows(c,f'''SELECT a.id,a.event,a.payload,a.created_at,u.name actor FROM audits a
                          LEFT JOIN users u ON u.id=a.actor_id WHERE a.workspace_id=?
-                         ORDER BY a.rowid DESC LIMIT 100''',(wid,))
+                         ORDER BY a.{AUDIT_ORDER} DESC LIMIT 100''',(wid,))
 
 
 @app.post('/api/workspaces/{wid}/settings')

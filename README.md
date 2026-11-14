@@ -52,3 +52,11 @@ python -m pytest -q
 - Full independent security testing and compliance assessment are outstanding.
 
 Do not claim certification, regulatory compliance or complete enterprise readiness from this release.
+
+## Free Render deployment
+
+`render-free.yaml` creates a free Render web service (with no persistent disk) and requires a private `DATABASE_URL` pointing to a separate persistent PostgreSQL database, such as Neon Free. This prevents losing login accounts and attendance on Render idle shutdown. The application auto-initializes its schema at startup.
+
+**Important:** Free hosting is intended for a personal evaluation or submission preview, **not official educational records**. No email-delivered OTP, MFA, verified institutions, disaster-recovery testing, or formal compliance assessment have been completed. Keep registration disabled and use fictitious classroom data.
+
+The first-owner activation uses a separately configured 10-digit deployment setup code. The setup code is *not* an email OTP; configure email verification and MFA before launching with actual users.
