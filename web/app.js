@@ -57,6 +57,7 @@ async function boot(){
  catch(e){if(!navigator.onLine){try{state.me=JSON.parse(localStorage.getItem('ae_snapshot')||'null');state.wid=localStorage.getItem('ae_workspace')}catch{}}}
  if(!state.me){renderLogin(state.setupRequired?'setup':'login');return}
  if(!dataWorkspace())state.wid=state.me.workspaces[0]?.id;
+ if(state.wid)localStorage.setItem('ae_workspace',state.wid);
  // Students use /checkin directly without accounts. Historic QR claims stay archived.
  await render();
  
@@ -149,6 +150,7 @@ async function pageOverview(dest){
  const unslotted=sessions.filter(s=>classMap[s.class_id] && localDay(s.starts_at)===day && !slots.some(t=>t.class_id===s.class_id));
  const controls=['day','week','month'].map(m=>`<button class="btn ${view===m?'primary':'outline'}" data-click="calendar-view:${m}">${m[0].toUpperCase()+m.slice(1)}</button>`).join('');
  dest.innerHTML=heading('TEACHER TIMETABLE',`My classes · ${center.toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'})}`,'The lessons you teach on the selected day, arranged by time.')+
+ `<p class="muted small" role="status">Current workspace: <strong>${esc(d.workspace.name)}</strong></p>`+
  (d.workspace.status==='pilot'?notice('Pilot workspace · Use authorised data only. Student selfie collection requires university approval and a verified email sender.','warn'):'')+
  `<div class="section-head"><h2>Teaching timetable</h2><div class="actions">${button('Manage batches','nav:classes','outline')}${button('+ Add weekly lesson','new-timetable-slot','primary')}</div></div>`+
  `<div class="section-head"><div class="actions">${button('←','calendar-shift:-1','outline')}${button('Today','calendar-today','outline')}${button('→','calendar-shift:1','outline')}${controls}</div></div>`+
@@ -156,7 +158,7 @@ async function pageOverview(dest){
  `<div class="section-head"><h2>${slots.length} ${slots.length===1?'lesson':'lessons'} scheduled</h2><span class="pill blue">${esc(schedule.timezone)}</span></div>`+
  `<div class="card timetable-list">${slots.map(s=>{const lessonSessions=classDayList(sessions,day).filter(x=>x.class_id===s.class_id);return `<div class="timetable-lesson"><div class="timetable-lesson-time"><strong>${esc(s.start_local)}</strong><span>${esc(s.end_local)}</span></div><div class="timetable-lesson-info"><div class="strong">${esc(s.class_title)}</div><p class="muted small">${esc(s.class_code)}${s.room?' · '+esc(s.room):''}</p><div class="actions">${button('Open class',`view-class-day:${s.class_id}`,'outline')}${lessonSessions.length?button('Attendance',`simple-session:${lessonSessions[0].id}`,'primary'):button('Set attendance time',`timetable-attendance:${s.id}`,'primary')}</div></div></div>`}).join('')||empty('No classes on this day','Add a weekly lesson once and it will appear automatically on the right day every week.')}</div>`+
  (unslotted.length?`<div class="section-head"><h2>Other attendance sessions</h2></div><div class="card">${unslotted.map(s=>rowCard('◷',s.class_title,`${new Date(s.starts_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} · ${esc(s.title)}`,pill(s.state),`simple-session:${s.id}`)).join('')}</div>`:'')+
- (!ownClasses.length?`<div class="card">${notice('No subjects are assigned to your teacher account yet. Create a class or ask the workspace administrator to assign one.','warn')}${button('+ Create class','new-class','primary')}</div>`:'');
+ (!ownClasses.length?`<div class="card">${notice('No batches are assigned to you in this workspace. Workspaces have separate batches and attendance. Create a batch here or ask the administrator to assign one.','warn')}${button('+ Create batch','new-class','primary')}</div>`:'');
 }
 function timetableDates(center,view){
  if(view==='day')return [new Date(center)];
@@ -620,8 +622,9 @@ window.addEventListener('change',async evt=>{
     state.teacherClasses=[];
     state.unlocked=null;
     localStorage.setItem('ae_workspace',state.wid);
-    await render();
-    toast('Workspace switched successfully.');
+    // Reload to prevent late responses from the previous workspace repainting this view.
+    window.location.reload();
+    return;
   }
   if(evt.target.id==='roster-class'){state.rosterClass=evt.target.value;await render()}
 });
