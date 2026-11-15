@@ -62,7 +62,7 @@ def test_csv_formula_injection_is_sanitized(site):
     _,c=site
     login(c,'admin@attendease.local')
     added=post(c,'/api/workspaces/york-demo/learners',{
-      'name':'=CMD(42)','student_code':'=HYPERLINK("https://example.test")','class_id':'cs101'
+      'name':'=CMD(42)','student_code':'=HYPERLINK("https://example.test")','class_id':'cs101','registered_email':'formula-test@example.invalid'
     })
     assert added.status_code==200,added.text
     report=c.get('/api/workspaces/york-demo/reports.csv')

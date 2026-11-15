@@ -1,62 +1,68 @@
 'use strict';
 (() => {
  const $=id=>document.getElementById(id);
- let ticket=null,expiresAt=0,stream=null,image=null,submitted=false;
+ let ticket=null,expiresAt=0,studentId='',image=null,stream=null,completed=false;
  const token=new URL(location.href).searchParams.get('t');
- // Do not leave the QR code in history, or transmit it to another origin.
  history.replaceState(null,'','/checkin');
- const status=(msg,isError=false)=>{const box=$('result');box.hidden=false;box.classList.toggle('error',isError);box.textContent=msg};
- const closeCamera=()=>{if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}const v=$('camera');v.srcObject=null;v.hidden=true};
+ const status=(message,bad=false)=>{const el=$('result');el.hidden=false;el.classList.toggle('error',bad);el.textContent=message;};
+ const closeCamera=()=>{if(stream){for(const t of stream.getTracks())t.stop();stream=null}const v=$('camera');v.srcObject=null;v.hidden=true;};
  window.addEventListener('pagehide',closeCamera);
- document.addEventListener('visibilitychange',()=>{if(document.hidden)closeCamera()});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)closeCamera();});
+ const step=n=>{for(let i=1;i<=3;i++){$('step'+i).classList.toggle('current',i===n)}$('id-form').hidden=n!==1;$('otp-form').hidden=n!==2;$('selfie-form').hidden=n!==3;$('result').hidden=true;};
  async function json(url,options={}){
-   const res=await fetch(url,{cache:'no-store',credentials:'omit',...options});
-   const body=await res.json().catch(()=>({detail:'Unexpected response'}));
-   if(!res.ok)throw Error(body.detail||`Unable to complete request (${res.status})`);
-   return body;
+  const response=await fetch(url,{cache:'no-store',credentials:'omit',...options});
+  const data=await response.json().catch(()=>({detail:'Unexpected response'}));
+  if(!response.ok)throw Error(data.detail||`Request failed (${response.status})`);
+  return data;
  }
- function displayTimer(){if(!ticket||submitted)return;const remaining=Math.max(0,Math.ceil((expiresAt-Date.now())/1000));$('countdown').textContent=remaining?`Finish before this check-in link expires: ${remaining}s`:'This check-in link expired. Scan the updated classroom QR again.';if(remaining===0){$('submit').disabled=true;closeCamera()}}
+ const post=(path,body)=>json(path,{method:'POST',headers:{'Content-Type':'application/json','X-AttendEase-Request':'1'},body:JSON.stringify(body)});
+ function tick(){if(!ticket||completed)return;const remaining=Math.max(0,Math.ceil((expiresAt-Date.now())/1000));$('countdown').textContent=remaining?`This check-in closes in ${remaining}s. The teacher's attendance stop time also applies.`:'Your link expired. Scan the current classroom QR again.';if(!remaining){['request-code','verify-code','submit'].forEach(id=>$(id).disabled=true);closeCamera();}}
  async function begin(){
-  if(!token){status('Please scan the classroom QR displayed by your teacher.',true);$('course').textContent='No active QR supplied.';return}
-  try{
-   const info=await json('/api/public/checkin/start?t='+encodeURIComponent(token));
-   ticket=info.ticket;expiresAt=Date.now()+info.expires_in_seconds*1000;
-   $('course').textContent=info.session_title;
-   $('checkin-form').hidden=false;$('countdown').textContent=info.notice;
-   setInterval(displayTimer,1000);
-  }catch(e){$('course').textContent='Unable to open this classroom QR.';status(e.message,true)}
+  if(!token){status('Please scan the QR shown by your teacher.',true);return;}
+  try{const data=await json('/api/public/checkin/start?t='+encodeURIComponent(token));
+   if(!data.otp_required)throw Error('Email verification is not enabled for this check-in.');
+   ticket=data.ticket;expiresAt=Date.now()+data.expires_in_seconds*1000;
+   $('course').textContent=data.session_title;step(1);setInterval(tick,1000);tick();
+  }catch(e){status(e.message,true);$('course').textContent='Unable to open this classroom QR';}
  }
+ $('id-form').addEventListener('submit',async event=>{
+  event.preventDefault();studentId=$('student-id').value.trim().toUpperCase();
+  $('request-code').disabled=true;
+  try{const data=await post('/api/public/checkin/request-code',{ticket,student_id:studentId});step(2);status(data.message);}
+  catch(e){status(e.message,true)}finally{$('request-code').disabled=false}
+ });
+ $('otp-form').addEventListener('submit',async event=>{
+  event.preventDefault();$('verify-code').disabled=true;
+  try{await post('/api/public/checkin/verify-code',{ticket,code:$('otp').value.trim()});step(3);}
+  catch(e){status(e.message,true)}finally{$('verify-code').disabled=false}
+ });
  $('open-camera').addEventListener('click',async()=>{
-  try{
-   if(!navigator.mediaDevices?.getUserMedia)throw Error('This browser cannot access a live camera. Ask your teacher for a manual check-in.');
+  try{if(!$('selfie-form') || $('selfie-form').hidden)throw Error('Verify your email first.');
+   if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera unavailable; ask your teacher for manual attendance.');
    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:640}}});
-   const v=$('camera');v.srcObject=stream;v.hidden=false;$('camera-placeholder').hidden=true;$('preview').hidden=true;
-   await v.play();$('capture').hidden=false;$('open-camera').hidden=true;$('retake').hidden=true;
-  }catch(e){closeCamera();status('Camera access failed. Check browser permissions or ask your teacher for a manual alternative. '+e.message,true)}
+   const v=$('camera');v.srcObject=stream;v.hidden=false;await v.play();
+   $('camera-placeholder').hidden=true;$('preview').hidden=true;$('capture').hidden=false;$('open-camera').hidden=true;
+  }catch(e){closeCamera();status(e.message,true)}
  });
  $('capture').addEventListener('click',()=>{
-  const v=$('camera');if(!stream||v.readyState<2){status('Camera not ready. Try again.',true);return}
-  const canvas=document.createElement('canvas');const max=640;
-  const factor=Math.min(1,max/Math.max(v.videoWidth,v.videoHeight));
-  canvas.width=Math.max(1,Math.round(v.videoWidth*factor));canvas.height=Math.max(1,Math.round(v.videoHeight*factor));
+  const v=$('camera');if(!stream||v.readyState<2){status('Camera is not ready yet.',true);return}
+  const canvas=document.createElement('canvas');const factor=Math.min(1,640/Math.max(v.videoWidth,v.videoHeight));
+  canvas.width=Math.round(v.videoWidth*factor);canvas.height=Math.round(v.videoHeight*factor);
   const ctx=canvas.getContext('2d');ctx.translate(canvas.width,0);ctx.scale(-1,1);ctx.drawImage(v,0,0,canvas.width,canvas.height);
   image=canvas.toDataURL('image/jpeg',0.72);
   $('preview').src=image;$('preview').hidden=false;$('camera-placeholder').hidden=true;
-  $('capture').hidden=true;$('retake').hidden=false;$('open-camera').hidden=true;closeCamera();
-  $('result').hidden=true;
+  $('capture').hidden=true;$('retake').hidden=false;closeCamera();
  });
- $('retake').addEventListener('click',()=>{image=null;$('preview').hidden=true;$('preview').removeAttribute('src');$('camera-placeholder').hidden=false;$('retake').hidden=true;$('open-camera').hidden=false;$('result').hidden=true});
- $('checkin-form').addEventListener('submit',async evt=>{
-  evt.preventDefault();if(submitted)return;
-  if(!image){status('Please take a live selfie before submitting. If you cannot, ask your teacher for manual attendance.',true);return}
-  if(!$('consent').checked){status('Please read the photo notice and confirm your choice.',true);return}
-  if(!ticket || Date.now()>expiresAt){status('Your check-in link has expired. Scan the current classroom QR.',true);return}
-  const button=$('submit');button.disabled=true;button.textContent='Submitting…';
-  try{
-   const result=await json('/api/public/checkin',{method:'POST',headers:{'Content-Type':'application/json','X-AttendEase-Request':'1'},body:JSON.stringify({ticket,student_id:$('student-id').value.trim(),image,consent:true})});
-   submitted=true;image=null;$('checkin-form').hidden=true;$('course').textContent='You can close this page.';
-   status(result.status==='flagged'?'Submitted for teacher review. You are not automatically marked present.':'Selfie received provisionally. Your teacher will finalise attendance.');
-  }catch(e){status(e.message,true);button.disabled=false;button.textContent='Submit check-in'}
+ $('retake').addEventListener('click',()=>{image=null;$('preview').hidden=true;$('preview').removeAttribute('src');$('retake').hidden=true;$('open-camera').hidden=false;$('camera-placeholder').hidden=false;});
+ $('selfie-form').addEventListener('submit',async event=>{
+  event.preventDefault();if(completed)return;
+  if(!image){status('Take your selfie first or ask the teacher for a manual alternative.',true);return}
+  if(!$('consent').checked){status('Read and accept the photo notice or ask for manual attendance.',true);return}
+  $('submit').disabled=true;
+  try{const r=await post('/api/public/checkin',{ticket,student_id:studentId,image,consent:true});
+   completed=true;closeCamera();image=null;$('selfie-form').hidden=true;
+   $('course').textContent='Attendance submitted';status(r.status==='flagged'?'Your submission needs teacher review.':'Your check-in was received. Your teacher will confirm attendance.');$('countdown').textContent='You may close this page.';
+  }catch(e){status(e.message,true);$('submit').disabled=false}
  });
  begin();
 })();

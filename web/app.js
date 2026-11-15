@@ -6,7 +6,7 @@ const esc = val=>String(val??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;'
 const when = value=>value?new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'—';
 const short = value=>value?new Date(value).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'—';
 const app=$('#app');
-let state={publicDemo:false,signupsEnabled:false,setupRequired:false,emailEnabled:false,selfieEnabled:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null,qrTimer:null};
+let state={publicDemo:false,signupsEnabled:false,setupRequired:false,emailEnabled:false,selfieEnabled:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null,qrTimer:null,classId:null,calendarView:'week',selectedDay:null};
 const ROLES=['owner','admin','teacher'];
 
 async function api(path, opts={}){
@@ -94,13 +94,8 @@ function renderLogin(mode='login'){
 
 function renderShell(){
  const w=workspace();
- const tabs=[
- ['overview','⌂','Overview'],['classes','▦','Classes'],['sessions','▣','Sessions'],
- ['learners','♙','Roster'],['reports','▥','Reports'],['offline','⇅','Offline'],
- ...(hasAdmin()?[['roles','♧','Roles'],['settings','⚙','Settings']]:[]),
- ...(isSuperadmin()?[['approvals','✓','Approvals']]:[])
- ];
- if(!tabs.some(x=>x[0]===state.page))state.page='overview';
+ const tabs=[['overview','⌂','My classes'],['reports','▥','Reports'],...(hasAdmin()?[['settings','⚙','Settings']]:[])];
+ if(!['class-detail','simple-session','learners'].includes(state.page) && !tabs.some(x=>x[0]===state.page))state.page='overview';
  app.innerHTML=`<div class="layout"><aside class="sidebar">
  <div class="brand"><img class="brand-symbol" src="/static/logo-mark.webp" alt=""/><div>AttendEase<div class="brand-sub">EDUCATION PLATFORM</div></div></div>
  <div class="side-menu" style="display:block"><div class="nav-caption">Workspace</div>${tabs.map(([id,icon,label])=>`<button class="nav-button ${state.page===id?'active':''}" data-click="nav:${id}"><span class="glyph">${icon}</span>${label}</button>`).join('')}</div>
@@ -123,6 +118,8 @@ async function render(){
  dest.innerHTML=`<div class="boot" style="padding:90px 0">Loading ${esc(state.page)}…</div>`;
  try{
   if(state.page==='overview')await pageOverview(dest);
+  else if(state.page==='class-detail')await pageClassDetail(dest);
+  else if(state.page==='simple-session')await pageSimpleSession(dest);
   else if(state.page==='classes')await pageClasses(dest);
   else if(state.page==='sessions')await pageSessions(dest);
   else if(state.page==='learners')await pageLearners(dest);
@@ -134,14 +131,52 @@ async function render(){
  }catch(e){dest.innerHTML=heading('Something went wrong','Unable to load this view')+notice(e.message,'danger')+`<p>${button('Try again','refresh','primary')}</p>`;}
 }
 async function pageOverview(dest){
- if(!navigator.onLine){dest.innerHTML=heading('Offline ready',"You're using AttendEase offline",'Prepared QR sessions and manual attendance can still work.')+
-  notice('Local attendance saves are provisional until they reach the server.','warn')+`<p>${button('Open offline tools','nav:offline','primary')}</p>`;return}
+ const classes=await api(`/api/workspaces/${state.wid}/classes`);
  const d=await api(`/api/workspaces/${state.wid}/overview`);state.workspace=d.workspace;
- dest.innerHTML=heading('Workspace overview',`Good to see you, ${state.me.user.name.split(' ')[0]}`,'Manage attendance, classes and student records in one place.')+
- `<div class="hero"><div><div class="eyebrow" style="color:#9fe9de">ATTENDANCE MADE SIMPLE</div><h2 style="font-size:1.65rem">Ready for your next class?</h2><p>Start a QR session, manage your roster or prepare a class for offline attendance.</p><p class="actions">${button('Create attendance session','new-session','green')} ${button('Prepare offline','nav:offline','outline')}</p></div><div class="hero-mark">✓</div></div>`+
- (d.workspace.status==='demo'?`<p style="margin-top:17px">${notice('This institution has not been verified. It is demo-only; do not import real student information.','warn')}</p>`:d.workspace.status==='pilot'?`<p style="margin-top:17px">${notice('Pilot workspace: only use data you are authorised to manage. Institutional verification and MFA are not complete.','warn')}</p>`:'')+
- `<div class="grid three" style="margin-top:18px">${statCard(d.stats.classes,'Accessible classes','▦')}${statCard(d.stats.sessions,'Recent sessions','▣')}${statCard(d.stats.learners||'—','Workspace learners','♙')}</div>`+
- `<div class="section-head"><h2>Recent sessions</h2>${button('View all','nav:sessions','soft')}</div><div class="card">${d.recent_sessions.length?d.recent_sessions.map(s=>rowCard('▣',s.title,s.class_title+' · '+when(s.starts_at),pill(s.state),`session:${s.id}`)).join(''):empty('No sessions yet','Create a class and start a session.')}</div>`;
+ dest.innerHTML=heading('TEACHER DASHBOARD',`Good morning, ${state.me.user.name.split(' ')[0]}`,'Choose a class to see its timetable and take attendance.')+
+ (d.workspace.status==='pilot'?notice('Pilot workspace · Use authorised data only. Selfie collection requires university approval and a verified email sender.','warn'):'')+
+ `<div class="section-head"><h2>My classes</h2>${button('+ Create class','new-class','primary')}</div>`+
+ `<div class="grid two">${classes.map(c=>`<div class="card"><div class="eyebrow">${esc(c.code)}</div><h2>${esc(c.title)}</h2><p class="muted small">${esc(c.teacher_name||'Teacher')}</p>${button('Open timetable',`view-class:${c.id}`,'primary')}</div>`).join('')||empty('No classes yet','Select Create class to add your first subject.')}</div>`;
+}
+const dateISO=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const dateFromISO=s=>{const [y,m,d]=s.split('-').map(Number);return new Date(y,m-1,d)};
+const localDay=s=>dateISO(new Date(s));
+function classDayList(sessions,day){return sessions.filter(s=>localDay(s.starts_at)===day).sort((a,b)=>a.starts_at.localeCompare(b.starts_at))}
+async function pageClassDetail(dest){
+ const classes=await api(`/api/workspaces/${state.wid}/classes`),cls=classes.find(c=>c.id===state.classId);
+ if(!cls){state.page='overview';await pageOverview(dest);return}
+ const sessions=await api(`/api/workspaces/${state.wid}/sessions?class_id=${encodeURIComponent(cls.id)}`);
+ const day=state.selectedDay||dateISO(new Date());state.selectedDay=day;
+ const center=dateFromISO(day),view=state.calendarView;
+ let dates=[];
+ if(view==='day')dates=[new Date(center)];
+ else if(view==='week'){const monday=new Date(center);monday.setDate(monday.getDate()-(monday.getDay()+6)%7);dates=Array.from({length:7},(_,i)=>{const x=new Date(monday);x.setDate(x.getDate()+i);return x})}
+ else {const year=center.getFullYear(),month=center.getMonth(),days=new Date(year,month+1,0).getDate();dates=Array.from({length:days},(_,i)=>new Date(year,month,i+1))}
+ const sessionsToday=classDayList(sessions,day);
+ const controls=['day','week','month'].map(m=>`<button class="btn ${view===m?'primary':'outline'}" data-click="calendar-view:${m}">${m[0].toUpperCase()+m.slice(1)}</button>`).join('');
+ dest.innerHTML=`<div class="eyebrow"><button class="btn ghost" data-click="nav:overview">← My classes</button></div>`+
+ heading(esc(cls.code),cls.title,'Select a date, choose attendance start and stop times, then display the live QR on your classroom projector.')+
+ `<div class="actions">${button('Class roster',`roster:${cls.id}`,'outline')}${button('+ Schedule attendance','schedule-attendance','primary')}</div>`+
+ `<div class="section-head"><h2>Timetable</h2><div class="actions">${button("←","calendar-shift:-1","outline")}${button("Today","calendar-today","outline")}${button("→","calendar-shift:1","outline")}${controls}</div></div>`+
+ `<div class="calendar-strip ${view==='month'?'calendar-month':''}">${dates.map(d=>{const ds=dateISO(d),count=classDayList(sessions,ds).length;return `<button class="day-tile ${ds===day?'active':''}" data-click="select-date:${ds}"><span>${d.toLocaleDateString(undefined,{weekday:'short'})}</span><strong>${d.getDate()}</strong>${count?`<small>${count} session${count>1?'s':''}</small>`:'<small>—</small>'}</button>`}).join('')}</div>`+
+ `<div class="section-head"><h2>${center.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric'})}</h2>${button('+ Set attendance time','schedule-attendance','primary')}</div>`+
+ `<div class="card">${sessionsToday.map(s=>rowCard('◷',s.title,`${new Date(s.starts_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`,pill(new Date()<new Date(s.starts_at)?'scheduled':new Date()>new Date(s.ends_at)?'ended':'active'),`simple-session:${s.id}`)).join('')||empty('No attendance scheduled','Create a session using the selected date and your preferred time window.')}</div>`;
+}
+async function pageSimpleSession(dest){
+ const sid=state.selectedSession;if(!sid){state.page='overview';await pageOverview(dest);return}
+ const [d,p]=await Promise.all([api(`/api/sessions/${sid}`),api(`/api/sessions/${sid}/projector-status`)]);
+ const s=d.session,now=Date.now(),active=now>=Date.parse(s.starts_at)&&now<=Date.parse(s.ends_at);
+ dest.innerHTML=`<div class="eyebrow">${button('← Timetable','back-class','ghost')}</div>`+
+ heading('ATTENDANCE',s.title,`${when(s.starts_at)} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`)+
+ `<div class="grid three" style="margin-top:22px">${statCard(p.total,'Students enrolled','♙')}${statCard(p.checked_in,'QR + OTP + selfie submitted','✓')}${statCard(p.flagged,'Needs teacher attention','!')}</div>`+
+ `<div class="card" style="margin-top:16px"><h2>${active?'Attendance is open':now<Date.parse(s.starts_at)?'Attendance not started':'Attendance closed'}</h2>`+
+ `<p class="muted small">Students must verify the code sent to their uniquely assigned email before their camera opens. Only aggregate numbers appear on the projector.</p>`+
+ `${active&&p.enabled?button('Display QR on projector',`projector:${sid}`,'primary'):notice(!p.enabled?'Email delivery or student check-in is not enabled. Use teacher-assisted attendance until configured.':'The QR will only be available between the scheduled start and stop times.','warn')}`+
+ `</div><div class="section-head"><h2>Check-ins</h2></div><div class="card">${(await api(`/api/sessions/${sid}/selfie-checkins`)).items.map(v=>`<div class="list-row"><div><strong>${esc(v.name)}</strong><p class="small muted">${esc(v.student_code)} · ${esc(v.status)}</p></div>${v.status==='flagged'?button('Review',`simple-review:${v.id}`,'outline'):pill(v.status)}</div>`).join('')||empty('No submissions yet','Once students verify their email and take a selfie, submitted check-ins will appear here.')}</div>`;
+}
+function openScheduleAttendance(){
+ if(!state.classId)throw Error('Choose a class first');const date=state.selectedDay||dateISO(new Date());
+ openModal(`<h2>Schedule attendance</h2><p class="muted small">Choose when students may scan your live QR. It stops automatically at the end time.</p><form data-form="schedule-attendance"><input type="hidden" name="class_id" value="${esc(state.classId)}">${field('Date','date','date',date,'required')}${field('Start time','start_time','time','09:00','required')}${field('Stop time','end_time','time','09:15','required')}${field('Session name','title','text','Class attendance','required')}<button class="btn primary">Create attendance window</button></form>`);
 }
 function statCard(v,label,icon){return `<div class="card"><div class="badge-circle">${icon}</div><div class="stat">${esc(v)}</div><div class="small muted">${esc(label)}</div></div>`}
 function rowCard(icon,title,desc,right='',action=''){
@@ -155,13 +190,13 @@ async function pageClasses(dest){
 }
 async function pageLearners(dest,clsId){
  const available=await api(`/api/workspaces/${state.wid}/classes`);
- let cid=clsId||state.rosterClass||available[0]?.id;
- state.rosterClass=cid;
- if(!cid){dest.innerHTML=heading('Academic roster','Learners')+empty('No classes available');return}
+ const cid=clsId||state.rosterClass||available[0]?.id;state.rosterClass=cid;
+ if(!cid){dest.innerHTML=heading('Class roster','No classes yet');return}
  const roster=await api(`/api/workspaces/${state.wid}/learners?class_id=${encodeURIComponent(cid)}`);
- dest.innerHTML=heading('Academic roster','Learners','Roster IDs are used for one-time QR and selfie check-in. Students do not sign in.')+
- `<div class="section-head"><h2>${esc(available.find(c=>c.id===cid)?.title||'Class roster')}</h2><div class="actions"><select id="roster-class" class="top-select">${available.map(c=>`<option value="${esc(c.id)}" ${cid===c.id?'selected':''}>${esc(c.title)}</option>`).join('')}</select>${hasAdmin()?button('+ Add learner','new-learner','primary'):''}</div></div>`+
- `<div class="card">${roster.map(l=>rowCard('♙',l.name,'Student code: '+l.student_code,pill('Roster only'))).join('')||empty('No learners','Add students to this class roster.')}</div>`;
+ dest.innerHTML=heading('CLASS ROSTER','Assigned student emails','Each student ID must be paired with one email. OTP codes go only to that address.')+
+ `<div class="section-head"><h2>${esc(available.find(c=>c.id===cid)?.title||'Class')}</h2>${button('+ Add student','new-learner','primary')}</div>`+
+ `<div class="card">${roster.map(l=>`<div class="list-row"><div><strong>${esc(l.name)}</strong><p class="muted small">${esc(l.student_code)} · ${esc(l.registered_email||'Email not yet assigned')}</p></div>${button('Edit email',`edit-email:${l.id}`,'outline')}</div>`).join('')||empty('No students yet','Add your students and their assigned emails to the roster.')}</div>`+
+ `<p>${button('← Back to timetable','back-class','outline')}</p>`;
 }
 async function pageSessions(dest){
  const sessions=await api(`/api/workspaces/${state.wid}/sessions`);
@@ -297,11 +332,10 @@ async function openCreateClass(){
 }
 async function openCreateLearner(){
  const classes=await api(`/api/workspaces/${state.wid}/classes`);
- openModal(`<h2>Add learner</h2><p class="muted small">Students never need an account. Add each student ID to your roster.</p><form data-form="new-learner">
- ${field('Full name','name','text','','required')}${field('Student code','student_code','text','','required')}
- 
- <div class="field"><label>Enrol in class</label><select name="class_id">${classes.map(c=>`<option value="${esc(c.id)}" ${state.rosterClass===c.id?'selected':''}>${esc(c.title)}</option>`).join('')}</select></div>
- <button class="btn primary" type="submit">Add learner</button></form>`);
+ openModal(`<h2>Add student to roster</h2><p class="muted small">No student account is created. OTPs will only be sent to this assigned email.</p><form data-form="new-learner">
+ ${field('Student name','name','text','','required')}${field('Student ID','student_code','text','','required')}${field('Assigned email','registered_email','email','','required autocomplete="off"')}
+ <div class="field"><label>Class</label><select name="class_id">${classes.map(c=>`<option value="${esc(c.id)}" ${state.rosterClass===c.id?'selected':''}>${esc(c.title)}</option>`).join('')}</select></div>
+ <button class="btn primary">Add student</button></form>`);
 }
 async function openCreateSession(prefill){
  const classes=await api(`/api/workspaces/${state.wid}/classes`);if(!classes.length)throw Error('Create or join a class first');
@@ -353,6 +387,30 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='logout'){
     if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}if(navigator.onLine)await api('/api/auth/logout',{method:'POST'});
     state.me=null;state.unlocked=null;localStorage.removeItem('ae_snapshot');localStorage.removeItem('ae_workspace');renderLogin();return
+  }
+  if(action==='view-class'){state.classId=arg;state.selectedDay=dateISO(new Date());state.page='class-detail';await render();return}
+  if(action==='calendar-shift'){
+    const d=dateFromISO(state.selectedDay||dateISO(new Date()));
+    if(state.calendarView==='month')d.setMonth(d.getMonth()+Number(arg));
+    else d.setDate(d.getDate()+(state.calendarView==='week'?7:1)*Number(arg));
+    state.selectedDay=dateISO(d);await render();return;
+  }
+  if(action==='calendar-today'){state.selectedDay=dateISO(new Date());await render();return}
+  if(action==='calendar-view'){state.calendarView=arg;await render();return}
+  if(action==='select-date'){state.selectedDay=arg;await render();return}
+  if(action==='schedule-attendance'){openScheduleAttendance();return}
+  if(action==='simple-session'){state.selectedSession=arg;state.page='simple-session';await render();return}
+  if(action==='back-class'){state.page='class-detail';await render();return}
+  if(action==='projector'){window.open('/projector/'+encodeURIComponent(arg),'_blank','noopener');return}
+  if(action==='edit-email'){
+    const roster=await api(`/api/workspaces/${state.wid}/learners?class_id=${encodeURIComponent(state.rosterClass)}`);
+    const l=roster.find(x=>x.id===arg);if(!l)throw Error('Student not found');
+    openModal(`<h2>Update assigned email</h2><p class="muted small">${esc(l.name)} · ${esc(l.student_code)}</p><form data-form="edit-email"><input type="hidden" name="learner_id" value="${esc(l.id)}">${field('Student email','email','email',l.registered_email||'','required')}<button class="btn primary">Save email</button></form>`);return;
+  }
+  if(action==='simple-review'){
+    const queue=await api(`/api/sessions/${state.selectedSession}/selfie-checkins`);
+    const x=queue.items.find(s=>s.id===arg);if(!x)throw Error('Check-in not found');
+    openModal(`<h2>Review submission</h2><p class="muted small">${esc(x.name)} · ${esc(x.student_code)}</p><button class="btn outline" data-click="selfie-photo:${esc(x.id)}">View private selfie</button><form data-form="review-selfie"><input type="hidden" name="checkin_id" value="${esc(x.id)}"><div class="field"><label>Decision</label><select name="decision"><option value="confirm">Confirm</option><option value="reject">Reject</option><option value="flag">Keep flagged</option></select></div><div class="field"><label>Reason</label><textarea name="reason" required minlength="4" maxlength="400"></textarea></div><button class="btn primary">Save decision</button></form>`);return;
   }
   if(action==='session'){await showSession(arg);return}
   if(action==='attendance-amend'){
@@ -429,13 +487,24 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
   if(name==='register'){result=await api('/api/auth/register',{method:'POST',body:v});toast(result.message);renderLogin();return}
   if(name==='new-workspace'){result=await api('/api/workspaces',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=result.id;localStorage.setItem('ae_workspace',state.wid);state.page='overview';closeModal();toast(result.status==='demo'?'Demo-only institutional workspace created':'Educator workspace created');await render();return}
   if(name==='new-class'){await api(`/api/workspaces/${state.wid}/classes`,{method:'POST',body:v});closeModal();toast('Class created');state.page='classes';await render();return}
-  if(name==='new-learner'){await api(`/api/workspaces/${state.wid}/learners`,{method:'POST',body:v});closeModal();toast('Learner added');state.page='learners';await render();return}
+  if(name==='new-learner'){await api(`/api/workspaces/${state.wid}/learners`,{method:'POST',body:v});closeModal();toast('Student added');state.page='learners';await render();return}
+  if(name==='schedule-attendance'){
+     const start=new Date(`${v.date}T${v.start_time}:00`),end=new Date(`${v.date}T${v.end_time}:00`);
+     if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)throw Error('Stop time must be after start time');
+     const mins=(end-start)/60000;if(mins<5||mins>480)throw Error('Attendance window must be 5–480 minutes');
+     result=await api(`/api/workspaces/${state.wid}/sessions`,{method:'POST',body:{class_id:v.class_id,title:v.title,starts_at:start.toISOString(),duration_min:mins}});
+     closeModal();toast('Attendance scheduled');state.selectedSession=result.id;state.page='simple-session';await render();return;
+  }
+  if(name==='edit-email'){
+     await api(`/api/workspaces/${state.wid}/learners/${v.learner_id}/registered-email`,{method:'POST',body:{email:v.email,class_id:state.rosterClass}});
+     closeModal();toast('Assigned email updated');await render();return;
+  }
   if(name==='new-session'){result=await api(`/api/workspaces/${state.wid}/sessions`,{method:'POST',body:v});closeModal();toast('Session created');await showSession(result.id);return}
   if(name==='new-role'){v.permissions=[...form.querySelectorAll('input[name=permission]:checked')].map(x=>x.value);await api(`/api/workspaces/${state.wid}/roles/drafts`,{method:'POST',body:v});closeModal();toast('Role draft submitted for publication');await render();return}
   if(name==='assign-role'){await api(`/api/workspaces/${state.wid}/roles/assign`,{method:'POST',body:v});closeModal();toast('Role assigned');await render();return}
   if(name==='settings'){await api(`/api/workspaces/${state.wid}/settings`,{method:'POST',body:v});toast('Settings saved');await render();return}
    if(name==='attendance-amend'){await api(`/api/attendance/${v.session_id}/${v.learner_id}/amend`,{method:'POST',body:{status:v.status,reason:v.reason}});closeModal();toast('Audited correction saved');await showSession(v.session_id);return}
-  if(name==='review-selfie'){await api(`/api/selfie-checkins/${v.checkin_id}/review`,{method:'POST',body:{decision:v.decision,reason:v.reason}});closeModal();toast('Selfie review recorded');await showSession(state.selectedSession);return}
+  if(name==='review-selfie'){await api(`/api/selfie-checkins/${v.checkin_id}/review`,{method:'POST',body:{decision:v.decision,reason:v.reason}});closeModal();toast('Selfie review recorded');if(state.page==='simple-session')await render();else await showSession(state.selectedSession);return}
   if(name==='review-appeal'){await api(`/api/appeals/${v.appeal_id}/review`,{method:'POST',body:{decision:v.decision,new_status:v.new_status,reason:v.reason}});closeModal();toast('Case reviewed');await render();return}
   if(name==='bulk-absent'){
      const ids=[...form.querySelectorAll('input[name=learner]:checked')].map(x=>x.value);
