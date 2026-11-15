@@ -1,5 +1,5 @@
 /* Application-shell caching only. API data is never cached by the service worker. */
-const VERSION = 'attendease-shell-v11-workspace-switch';
+const VERSION = 'attendease-shell-v12-workspace-switch';
 const ASSETS = ['/', '/static/styles.css', '/static/simple.css', '/static/app.js', '/manifest.json', '/static/logo-mark.webp', '/static/icon-192.png', '/static/icon-512.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(VERSION).then(cache=>cache.addAll(ASSETS)).then(()=>self.skipWaiting()));
