@@ -5,3 +5,12 @@
 .day-tile.active{background:#20483f;color:#fff;border-color:#20483f}.day-tile.active span,.day-tile.active small{color:#e0eee7}
 .calendar-month{grid-template-columns:repeat(7,minmax(0,1fr))}
 @media(max-width:550px){.calendar-strip{gap:4px}.day-tile{padding:9px 2px}.day-tile strong{font-size:16px}.calendar-month .day-tile small{font-size:9px}}
+
+/* Teacher's actual daily teaching timetable, not a list of all subjects. */
+.timetable-list{padding:6px 16px}
+.timetable-lesson{display:flex;gap:18px;padding:20px 2px;border-bottom:1px solid #e7ebe8;align-items:flex-start}
+.timetable-lesson:last-child{border-bottom:0}
+.timetable-lesson-time{min-width:76px;display:flex;flex-direction:column;gap:5px;color:#16473e;font-variant-numeric:tabular-nums}
+.timetable-lesson-time span{font-size:12px;color:#63766f}
+.timetable-lesson-info{flex:1;min-width:0}.timetable-lesson-info p{margin:6px 0 12px}
+@media(max-width:550px){.timetable-lesson{gap:10px}.timetable-lesson-time{min-width:59px}.timetable-lesson .actions{flex-wrap:wrap}}

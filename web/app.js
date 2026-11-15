@@ -6,7 +6,7 @@ const esc = val=>String(val??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;'
 const when = value=>value?new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'—';
 const short = value=>value?new Date(value).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'—';
 const app=$('#app');
-let state={publicDemo:false,signupsEnabled:false,setupRequired:false,emailEnabled:false,selfieEnabled:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null,qrTimer:null,classId:null,calendarView:'week',selectedDay:null};
+let state={publicDemo:false,signupsEnabled:false,setupRequired:false,emailEnabled:false,selfieEnabled:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null,qrTimer:null,classId:null,calendarView:'day',selectedDay:null,timetableSlots:[],timetableToday:null};
 const ROLES=['owner','admin','teacher'];
 
 async function api(path, opts={}){
@@ -95,7 +95,7 @@ function renderLogin(mode='login'){
 function renderShell(){
  const w=workspace();
  const tabs=[['overview','⌂','My classes'],['reports','▥','Reports'],...(hasAdmin()?[['settings','⚙','Settings']]:[])];
- if(!['class-detail','simple-session','learners'].includes(state.page) && !tabs.some(x=>x[0]===state.page))state.page='overview';
+ if(!['class-detail','simple-session','learners','classes'].includes(state.page) && !tabs.some(x=>x[0]===state.page))state.page='overview';
  app.innerHTML=`<div class="layout"><aside class="sidebar">
  <div class="brand"><img class="brand-symbol" src="/static/logo-mark.webp" alt=""/><div>AttendEase<div class="brand-sub">EDUCATION PLATFORM</div></div></div>
  <div class="side-menu" style="display:block"><div class="nav-caption">Workspace</div>${tabs.map(([id,icon,label])=>`<button class="nav-button ${state.page===id?'active':''}" data-click="nav:${id}"><span class="glyph">${icon}</span>${label}</button>`).join('')}</div>
@@ -131,12 +131,47 @@ async function render(){
  }catch(e){dest.innerHTML=heading('Something went wrong','Unable to load this view')+notice(e.message,'danger')+`<p>${button('Try again','refresh','primary')}</p>`;}
 }
 async function pageOverview(dest){
- const classes=await api(`/api/workspaces/${state.wid}/classes`);
- const d=await api(`/api/workspaces/${state.wid}/overview`);state.workspace=d.workspace;
- dest.innerHTML=heading('TEACHER DASHBOARD',`Good morning, ${state.me.user.name.split(' ')[0]}`,'Choose a class to see its timetable and take attendance.')+
- (d.workspace.status==='pilot'?notice('Pilot workspace · Use authorised data only. Selfie collection requires university approval and a verified email sender.','warn'):'')+
- `<div class="section-head"><h2>My classes</h2>${button('+ Create class','new-class','primary')}</div>`+
- `<div class="grid two">${classes.map(c=>`<div class="card"><div class="eyebrow">${esc(c.code)}</div><h2>${esc(c.title)}</h2><p class="muted small">${esc(c.teacher_name||'Teacher')}</p>${button('Open timetable',`view-class:${c.id}`,'primary')}</div>`).join('')||empty('No classes yet','Select Create class to add your first subject.')}</div>`;
+ const [classes,d,schedule,sessions]=await Promise.all([
+  api(`/api/workspaces/${state.wid}/classes`),
+  api(`/api/workspaces/${state.wid}/overview`),
+  api(`/api/workspaces/${state.wid}/timetable`),
+  api(`/api/workspaces/${state.wid}/sessions`)
+ ]);
+ state.workspace=d.workspace;state.timetableSlots=schedule.slots;state.timetableToday=schedule.today;state.teacherClasses=classes;
+ const ownClasses=classes.filter(c=>c.teacher_id===state.me.user.id);
+ const classMap=Object.fromEntries(ownClasses.map(c=>[c.id,c]));
+ const day=state.selectedDay||schedule.today;state.selectedDay=day;
+ const center=dateFromISO(day),view=state.calendarView;
+ const dates=timetableDates(center,view);
+ const slots=classTimetableDay(schedule.slots,day);
+ // Keep existing dated attendance sessions visible even without a weekly slot.
+ const unslotted=sessions.filter(s=>classMap[s.class_id] && localDay(s.starts_at)===day && !slots.some(t=>t.class_id===s.class_id));
+ const controls=['day','week','month'].map(m=>`<button class="btn ${view===m?'primary':'outline'}" data-click="calendar-view:${m}">${m[0].toUpperCase()+m.slice(1)}</button>`).join('');
+ dest.innerHTML=heading('TEACHER TIMETABLE',`My classes · ${center.toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'})}`,'The lessons you teach on the selected day, arranged by time.')+
+ (d.workspace.status==='pilot'?notice('Pilot workspace · Use authorised data only. Student selfie collection requires university approval and a verified email sender.','warn'):'')+
+ `<div class="section-head"><h2>Teaching timetable</h2><div class="actions">${button('Manage subjects','nav:classes','outline')}${button('+ Add weekly lesson','new-timetable-slot','primary')}</div></div>`+
+ `<div class="section-head"><div class="actions">${button('←','calendar-shift:-1','outline')}${button('Today','calendar-today','outline')}${button('→','calendar-shift:1','outline')}${controls}</div></div>`+
+ `<div class="calendar-strip ${view==='month'?'calendar-month':''}">${dates.map(d=>{const ds=dateISO(d),count=classTimetableDay(schedule.slots,ds).length;return `<button class="day-tile ${ds===day?'active':''}" data-click="select-date:${ds}"><span>${d.toLocaleDateString(undefined,{weekday:'short'})}</span><strong>${d.getDate()}</strong><small>${count?`${count} class${count>1?'es':''}`:'—'}</small></button>`}).join('')}</div>`+
+ `<div class="section-head"><h2>${slots.length} ${slots.length===1?'lesson':'lessons'} scheduled</h2><span class="pill blue">${esc(schedule.timezone)}</span></div>`+
+ `<div class="card timetable-list">${slots.map(s=>{const lessonSessions=classDayList(sessions,day).filter(x=>x.class_id===s.class_id);return `<div class="timetable-lesson"><div class="timetable-lesson-time"><strong>${esc(s.start_local)}</strong><span>${esc(s.end_local)}</span></div><div class="timetable-lesson-info"><div class="strong">${esc(s.class_title)}</div><p class="muted small">${esc(s.class_code)}${s.room?' · '+esc(s.room):''}</p><div class="actions">${button('Open class',`view-class-day:${s.class_id}`,'outline')}${lessonSessions.length?button('Attendance',`simple-session:${lessonSessions[0].id}`,'primary'):button('Set attendance time',`timetable-attendance:${s.id}`,'primary')}</div></div></div>`}).join('')||empty('No classes on this day','Add a weekly lesson once and it will appear automatically on the right day every week.')}</div>`+
+ (unslotted.length?`<div class="section-head"><h2>Other attendance sessions</h2></div><div class="card">${unslotted.map(s=>rowCard('◷',s.class_title,`${new Date(s.starts_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} · ${esc(s.title)}`,pill(s.state),`simple-session:${s.id}`)).join('')}</div>`:'')+
+ (!ownClasses.length?`<div class="card">${notice('No subjects are assigned to your teacher account yet. Create a class or ask the workspace administrator to assign one.','warn')}${button('+ Create class','new-class','primary')}</div>`:'');
+}
+function timetableDates(center,view){
+ if(view==='day')return [new Date(center)];
+ if(view==='week'){const monday=new Date(center);monday.setDate(monday.getDate()-(monday.getDay()+6)%7);return Array.from({length:7},(_,i)=>{const d=new Date(monday);d.setDate(d.getDate()+i);return d})}
+ return Array.from({length:new Date(center.getFullYear(),center.getMonth()+1,0).getDate()},(_,i)=>new Date(center.getFullYear(),center.getMonth(),i+1));
+}
+function classTimetableDay(slots,day){const weekday=(dateFromISO(day).getDay()+6)%7;return slots.filter(s=>Number(s.weekday)===weekday).sort((a,b)=>a.start_local.localeCompare(b.start_local))}
+function openNewTimetableSlot(){
+ const classes=(state.teacherClasses||[]).filter(c=>c.teacher_id===state.me.user.id);
+ if(!classes.length)throw Error('Create or assign a teaching class before adding weekly lessons');
+ const selected=(dateFromISO(state.selectedDay||state.timetableToday||dateISO(new Date())).getDay()+6)%7;
+ openModal(`<h2>Add a weekly lesson</h2><p class="muted small">Choose the class, weekday and teaching time. It will appear in your timetable every week.</p><form data-form="new-timetable-slot">
+ <div class="field"><label>Class</label><select name="class_id" required>${classes.map(c=>`<option value="${esc(c.id)}" ${c.id===state.classId?'selected':''}>${esc(c.title)} (${esc(c.code)})</option>`).join('')}</select></div>
+ <div class="field"><label>Day of week</label><select name="weekday">${['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((d,i)=>`<option value="${i}" ${i===selected?'selected':''}>${d}</option>`).join('')}</select></div>
+ ${field('Class starts','start_local','time','09:00','required')}${field('Class ends','end_local','time','10:00','required')}${field('Room (optional)','room','text','','maxlength="80"')}
+ <button class="btn primary">Save weekly lesson</button></form>`);
 }
 const dateISO=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 const dateFromISO=s=>{const [y,m,d]=s.split('-').map(Number);return new Date(y,m-1,d)};
@@ -145,7 +180,7 @@ function classDayList(sessions,day){return sessions.filter(s=>localDay(s.starts_
 async function pageClassDetail(dest){
  const classes=await api(`/api/workspaces/${state.wid}/classes`),cls=classes.find(c=>c.id===state.classId);
  if(!cls){state.page='overview';await pageOverview(dest);return}
- const sessions=await api(`/api/workspaces/${state.wid}/sessions?class_id=${encodeURIComponent(cls.id)}`);
+ const [sessions,schedule]=await Promise.all([api(`/api/workspaces/${state.wid}/sessions?class_id=${encodeURIComponent(cls.id)}`),api(`/api/workspaces/${state.wid}/timetable`)]);
  const day=state.selectedDay||dateISO(new Date());state.selectedDay=day;
  const center=dateFromISO(day),view=state.calendarView;
  let dates=[];
@@ -153,14 +188,17 @@ async function pageClassDetail(dest){
  else if(view==='week'){const monday=new Date(center);monday.setDate(monday.getDate()-(monday.getDay()+6)%7);dates=Array.from({length:7},(_,i)=>{const x=new Date(monday);x.setDate(x.getDate()+i);return x})}
  else {const year=center.getFullYear(),month=center.getMonth(),days=new Date(year,month+1,0).getDate();dates=Array.from({length:days},(_,i)=>new Date(year,month,i+1))}
  const sessionsToday=classDayList(sessions,day);
+ const lessonSlots=classTimetableDay(schedule.slots,day).filter(s=>s.class_id===cls.id);
+ state.timetableSlots=schedule.slots;state.timetableToday=schedule.today;
  const controls=['day','week','month'].map(m=>`<button class="btn ${view===m?'primary':'outline'}" data-click="calendar-view:${m}">${m[0].toUpperCase()+m.slice(1)}</button>`).join('');
  dest.innerHTML=`<div class="eyebrow"><button class="btn ghost" data-click="nav:overview">← My classes</button></div>`+
  heading(esc(cls.code),cls.title,'Select a date, choose attendance start and stop times, then display the live QR on your classroom projector.')+
  `<div class="actions">${button('Class roster',`roster:${cls.id}`,'outline')}${button('+ Schedule attendance','schedule-attendance','primary')}</div>`+
  `<div class="section-head"><h2>Timetable</h2><div class="actions">${button("←","calendar-shift:-1","outline")}${button("Today","calendar-today","outline")}${button("→","calendar-shift:1","outline")}${controls}</div></div>`+
- `<div class="calendar-strip ${view==='month'?'calendar-month':''}">${dates.map(d=>{const ds=dateISO(d),count=classDayList(sessions,ds).length;return `<button class="day-tile ${ds===day?'active':''}" data-click="select-date:${ds}"><span>${d.toLocaleDateString(undefined,{weekday:'short'})}</span><strong>${d.getDate()}</strong>${count?`<small>${count} session${count>1?'s':''}</small>`:'<small>—</small>'}</button>`}).join('')}</div>`+
+ `<div class="calendar-strip ${view==='month'?'calendar-month':''}">${dates.map(d=>{const ds=dateISO(d),count=classTimetableDay(schedule.slots,ds).filter(x=>x.class_id===cls.id).length;return `<button class="day-tile ${ds===day?'active':''}" data-click="select-date:${ds}"><span>${d.toLocaleDateString(undefined,{weekday:'short'})}</span><strong>${d.getDate()}</strong>${count?`<small>${count} session${count>1?'s':''}</small>`:'<small>—</small>'}</button>`}).join('')}</div>`+
  `<div class="section-head"><h2>${center.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric'})}</h2>${button('+ Set attendance time','schedule-attendance','primary')}</div>`+
- `<div class="card">${sessionsToday.map(s=>rowCard('◷',s.title,`${new Date(s.starts_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`,pill(new Date()<new Date(s.starts_at)?'scheduled':new Date()>new Date(s.ends_at)?'ended':'active'),`simple-session:${s.id}`)).join('')||empty('No attendance scheduled','Create a session using the selected date and your preferred time window.')}</div>`;
+ `<div class="card">${lessonSlots.map(slot=>`<div class="list-row"><div><strong>${esc(slot.start_local)}–${esc(slot.end_local)}</strong><p class="muted small">${esc(slot.room||'Weekly lesson')}</p></div><div class="actions">${button('Set attendance time',`timetable-attendance:${slot.id}`,'primary')}${button('Remove slot',`remove-timetable-slot:${slot.id}`,'outline')}</div></div>`).join('')||empty('No weekly class on this day','Add a teaching slot from My classes to populate your timetable.')}</div>`+
+ `<div class="section-head"><h2>Attendance windows</h2></div><div class="card">${sessionsToday.map(s=>`<div class="list-row"><div><strong>${esc(s.title)}</strong><p class="muted small">${new Date(s.starts_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}</p></div><div class="actions">${pill(new Date()<new Date(s.starts_at)?'scheduled':new Date()>new Date(s.ends_at)?'ended':'active')}${button('Open',`simple-session:${s.id}`,'outline')}${button('Delete',`delete-attendance-session:${s.id}`,'danger')}</div></div>`).join('')||empty('No attendance scheduled','Create a session using the selected date and your preferred time window.')}</div>`;
 }
 async function pageSimpleSession(dest){
  const sid=state.selectedSession;if(!sid){state.page='overview';await pageOverview(dest);return}
@@ -169,14 +207,16 @@ async function pageSimpleSession(dest){
  dest.innerHTML=`<div class="eyebrow">${button('← Timetable','back-class','ghost')}</div>`+
  heading('ATTENDANCE',s.title,`${when(s.starts_at)} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`)+
  `<div class="grid three" style="margin-top:22px">${statCard(p.total,'Students enrolled','♙')}${statCard(p.checked_in,'QR + OTP + selfie submitted','✓')}${statCard(p.flagged,'Needs teacher attention','!')}</div>`+
+ `<div class="actions" style="margin:14px 0">${button('Delete attendance session',`delete-attendance-session:${sid}`,'danger')}</div>`+
  `<div class="card" style="margin-top:16px"><h2>${active?'Attendance is open':now<Date.parse(s.starts_at)?'Attendance not started':'Attendance closed'}</h2>`+
  `<p class="muted small">Students must verify the code sent to their uniquely assigned email before their camera opens. Only aggregate numbers appear on the projector.</p>`+
  `${active&&p.enabled?button('Display QR on projector',`projector:${sid}`,'primary'):notice(!p.email_configured?'Resend email delivery is not configured on the running server. Check RESEND_API_KEY and ATTENDEASE_FROM_EMAIL in Render, then redeploy.':!p.student_checkin_enabled?'Resend credentials are present, but student QR/selfie check-in is disabled. The feature requires institutional authorisation and privacy safeguards before activation.':'The QR will only be available between the scheduled start and stop times.','warn')}`+
  `</div><div class="section-head"><h2>Check-ins</h2></div><div class="card">${(await api(`/api/sessions/${sid}/selfie-checkins`)).items.map(v=>`<div class="list-row"><div><strong>${esc(v.name)}</strong><p class="small muted">${esc(v.student_code)} · ${esc(v.status)}</p></div>${v.status==='flagged'?button('Review',`simple-review:${v.id}`,'outline'):pill(v.status)}</div>`).join('')||empty('No submissions yet','Once students verify their email and take a selfie, submitted check-ins will appear here.')}</div>`;
 }
-function openScheduleAttendance(){
+function openScheduleAttendance(slot=null){
  if(!state.classId)throw Error('Choose a class first');const date=state.selectedDay||dateISO(new Date());
- openModal(`<h2>Schedule attendance</h2><p class="muted small">Choose when students may scan your live QR. It stops automatically at the end time.</p><form data-form="schedule-attendance"><input type="hidden" name="class_id" value="${esc(state.classId)}">${field('Date','date','date',date,'required')}${field('Start time','start_time','time','09:00','required')}${field('Stop time','end_time','time','09:15','required')}${field('Session name','title','text','Class attendance','required')}<button class="btn primary">Create attendance window</button></form>`);
+ const start=slot?.start_local||'09:00';const end=slot?.end_local||'09:15';
+ openModal(`<h2>Schedule attendance</h2><p class="muted small">Choose when students may scan your live QR. It stops automatically at the end time.</p><form data-form="schedule-attendance"><input type="hidden" name="class_id" value="${esc(state.classId)}">${field('Date','date','date',date,'required')}${field('Start time','start_time','time',start,'required')}${field('Stop time','end_time','time',end,'required')}${field('Session name','title','text','Class attendance','required')}<button class="btn primary">Create attendance window</button></form>`);
 }
 function statCard(v,label,icon){return `<div class="card"><div class="badge-circle">${icon}</div><div class="stat">${esc(v)}</div><div class="small muted">${esc(label)}</div></div>`}
 function rowCard(icon,title,desc,right='',action=''){
@@ -185,7 +225,7 @@ function rowCard(icon,title,desc,right='',action=''){
 async function pageClasses(dest){
  const classes=await api(`/api/workspaces/${state.wid}/classes`);
  dest.innerHTML=heading('Academics','Classes & subjects','Everything starts with a class roster and assigned educator.')+
- `<div class="section-head"><h2>My classes <span class="pill">${classes.length}</span></h2>${hasAdmin()?button('+ New class','new-class','primary'):''}</div>
+ `<div class="section-head"><h2>My classes <span class="pill">${classes.length}</span></h2>${button('+ New class','new-class','primary')}</div>
  <div class="grid two">${classes.map(c=>`<div class="card"><div class="actions" style="justify-content:space-between"><span class="logo-badge">${esc(c.code)}</span><span class="pill blue">Class</span></div><h2 style="margin:18px 0 7px">${esc(c.title)}</h2><div class="muted small">Teacher: ${esc(c.teacher_name||'Unassigned')}</div><div class="line"></div><div class="actions">${button('View roster',`roster:${c.id}`,'outline')}${button('Start session',`quick-session:${c.id}`,'primary')}</div></div>`).join('')||empty('No classes yet','Ask your administrator to create a class.')}</div>`;
 }
 async function pageLearners(dest,clsId){
@@ -388,14 +428,26 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
     if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}if(navigator.onLine)await api('/api/auth/logout',{method:'POST'});
     state.me=null;state.unlocked=null;localStorage.removeItem('ae_snapshot');localStorage.removeItem('ae_workspace');renderLogin();return
   }
-  if(action==='view-class'){state.classId=arg;state.selectedDay=dateISO(new Date());state.page='class-detail';await render();return}
+  if(action==='view-class'){state.classId=arg;state.selectedDay=state.selectedDay||dateISO(new Date());state.page='class-detail';await render();return}
+  if(action==='view-class-day'){state.classId=arg;state.page='class-detail';await render();return}
+  if(action==='new-timetable-slot'){openNewTimetableSlot();return}
+  if(action==='timetable-attendance'){const slot=state.timetableSlots.find(s=>s.id===arg) || (await api(`/api/workspaces/${state.wid}/timetable`)).slots.find(s=>s.id===arg);if(!slot)throw Error('Refresh the timetable');state.classId=slot.class_id;openScheduleAttendance(slot);return}
+  if(action==='remove-timetable-slot'){if(!window.confirm('Remove this lesson from the weekly timetable? Attendance records will not be deleted.'))return;await api(`/api/workspaces/${state.wid}/timetable/${encodeURIComponent(arg)}`,{method:'DELETE'});toast('Weekly lesson removed');await render();return}
+  if(action==='delete-attendance-session'){
+    if(!window.confirm('Delete this attendance session from the timetable? Only sessions with no student check-ins or attendance records can be deleted. This action is audited.'))return;
+    await api(`/api/sessions/${encodeURIComponent(arg)}`,{method:'DELETE'});
+    toast('Attendance session deleted from timetable');
+    state.selectedSession=null;
+    if(state.page==='simple-session')state.page='class-detail';
+    await render();return;
+  }
   if(action==='calendar-shift'){
     const d=dateFromISO(state.selectedDay||dateISO(new Date()));
     if(state.calendarView==='month')d.setMonth(d.getMonth()+Number(arg));
     else d.setDate(d.getDate()+(state.calendarView==='week'?7:1)*Number(arg));
     state.selectedDay=dateISO(d);await render();return;
   }
-  if(action==='calendar-today'){state.selectedDay=dateISO(new Date());await render();return}
+  if(action==='calendar-today'){state.selectedDay=state.timetableToday||dateISO(new Date());await render();return}
   if(action==='calendar-view'){state.calendarView=arg;await render();return}
   if(action==='select-date'){state.selectedDay=arg;await render();return}
   if(action==='schedule-attendance'){openScheduleAttendance();return}
@@ -486,6 +538,7 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
   if(name==='login'){result=await api('/api/auth/login',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=state.me.workspaces[0]?.id;state.page='overview';toast('Signed in');await render();return}
   if(name==='register'){result=await api('/api/auth/register',{method:'POST',body:v});toast(result.message);renderLogin();return}
   if(name==='new-workspace'){result=await api('/api/workspaces',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=result.id;localStorage.setItem('ae_workspace',state.wid);state.page='overview';closeModal();toast(result.status==='demo'?'Demo-only institutional workspace created':'Educator workspace created');await render();return}
+  if(name==='new-timetable-slot'){await api(`/api/workspaces/${state.wid}/timetable`,{method:'POST',body:v});closeModal();toast('Weekly lesson added');await render();return}
   if(name==='new-class'){await api(`/api/workspaces/${state.wid}/classes`,{method:'POST',body:v});closeModal();toast('Class created');state.page='classes';await render();return}
   if(name==='new-learner'){await api(`/api/workspaces/${state.wid}/learners`,{method:'POST',body:v});closeModal();toast('Student added');state.page='learners';await render();return}
   if(name==='schedule-attendance'){
