@@ -32,3 +32,7 @@ Original admin, audit, academic reports, role controls, and previous attendance 
 `python -m pytest -q` and `node --check` for all scripts.
 
 For implementation, threats, data handling and rollout requirements, see `docs/SIMPLE_TEACHER_WORKFLOW.md`.
+
+## Daily teaching timetable
+
+**My Classes** now means lessons the signed-in teacher has to teach on the selected day, not all subjects they have ever created. Teachers add recurring weekly lesson slots, then navigate Day / Week / Month views. Attendance windows and projector QRs are opened separately from each lesson. See `docs/DAILY_TIMETABLE.md`.
