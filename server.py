@@ -344,6 +344,39 @@ def seed(c):
 
 init_db()
 
+def activate_authorized_single_university_pilot():
+    """One-time owner pilot activation; not external institutional verification."""
+    wid = os.environ.get('ATTENDEASE_PILOT_WORKSPACE_ID', '').strip()
+    if not wid:
+        return
+    with db() as c:
+        w = one(c, """SELECT w.id,w.status,w.kind,w.name,w.owner_id,u.email
+                      FROM workspaces w JOIN users u ON u.id=w.owner_id
+                      WHERE w.id=?""", (wid,))
+        if not w or w['status'] != 'demo':
+            return
+        owner = one(c, """SELECT user_id FROM platform_admins
+                          WHERE user_id=? AND role='superadmin'""", (w['owner_id'],))
+        if not (w['kind'] == 'university'
+                and w['name'] == 'University of York Mumbai HCI Classes'
+                and w['email'].lower() == BOOTSTRAP_EMAIL
+                and owner):
+            raise RuntimeError('Pilot activation rejected: expected workspace owner/superadmin identity does not match')
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            current = one(c, 'SELECT status FROM workspaces WHERE id=?', (wid,))
+            if current and current['status'] == 'demo':
+                c.execute("UPDATE workspaces SET status='pilot' WHERE id=? AND status='demo'", (wid,))
+                audit(c, wid, w['owner_id'], 'workspace.pilot_activated',
+                      {'mode':'scoped_founder_pilot','institution_independently_verified':False,
+                       'note':'University authorisation and production security review still required'})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+
+activate_authorized_single_university_pilot()
+
 FAILED_LOGINS: dict[str, list[float]] = {}
 
 
@@ -473,7 +506,9 @@ def check_workspace_writable(c,wid):
     if not ws:
         error('Workspace not found',404)
     if ws['status']=='demo':
-        error('This provisional institution is demo-only; real data cannot be entered until verified',403)
+        error('This provisional institution is demo-only; pilot activation or institution verification is required',403)
+    if ws['status'] not in ('personal','verified','pilot'):
+        error('Workspace is not active',403)
     return ws
 
 
