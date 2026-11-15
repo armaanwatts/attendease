@@ -109,6 +109,7 @@ function renderShell(){
  if(matchMedia('(max-width:820px)').matches){$('.side-menu').style.display='flex'}
 }
 async function render(){
+ if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}
  if(!state.me){renderLogin();return}
  renderShell();const dest=$('#content');
  if(!navigator.onLine && !['offline','overview'].includes(state.page)){
@@ -210,10 +211,22 @@ async function pageSimpleSession(dest){
  `<div class="actions" style="margin:14px 0">${button('Delete attendance session',`delete-attendance-session:${sid}`,'danger')}</div>`+
  `<div class="card" style="margin-top:16px"><h2>${active?'Attendance is open':now<Date.parse(s.starts_at)?'Attendance not started':'Attendance closed'}</h2>`+
  `<p class="muted small">Students must verify the code sent to their uniquely assigned email before their camera opens. Only aggregate numbers appear on the projector.</p>`+
- `${active&&p.qr_available?button(p.enabled?'Display live QR on projector':'Preview rotating QR on projector',`projector:${sid}`,'primary'):notice('The QR becomes available during the scheduled start and stop times.','warn')}`+
+ `${active&&p.qr_available?`<div class="center" style="margin:18px 0"><img id="session-inline-qr" class="qr-img" alt="Rotating attendance QR for this session" src="/api/sessions/${encodeURIComponent(sid)}/student-qr.png?v=${Math.floor(Date.now()/30000)}"><p id="session-inline-qr-clock" class="muted small">QR rotates every 30 seconds</p></div>`+button(p.enabled?'Display live QR on projector':'Preview rotating QR on projector',`projector:${sid}`,'primary'):notice('The QR becomes available during the scheduled start and stop times.','warn')}`+
  `${active&&!p.enabled?notice(!p.email_configured?'QR preview only: Resend email delivery is not configured. Students cannot complete a check-in.':'QR preview only: student check-in and selfie collection are disabled. No attendance will be recorded by scanning this code.','warn'):''}`+
  `</div><div class="section-head"><h2>Check-ins</h2></div><div class="card">${(await api(`/api/sessions/${sid}/selfie-checkins`)).items.map(v=>`<div class="list-row"><div><strong>${esc(v.name)}</strong><p class="small muted">${esc(v.student_code)} · ${esc(v.status)}</p></div>${v.status==='flagged'?button('Review',`simple-review:${v.id}`,'outline'):pill(v.status)}</div>`).join('')||empty('No submissions yet','Once students verify their email and take a selfie, submitted check-ins will appear here.')}</div>`;
-}
+ if(active&&p.qr_available){
+  let last=-1;
+  const updateInlineQr=()=>{
+   const img=$('#session-inline-qr'),clock=$('#session-inline-qr-clock');
+   if(!img||!clock||Date.now()>Date.parse(s.ends_at)){if(img)img.hidden=true;if(clock)clock.textContent='Attendance window has ended';clearInterval(state.qrTimer);state.qrTimer=null;return;}
+   const slot=Math.floor(Date.now()/30000);
+   if(slot!==last){last=slot;img.src='/api/sessions/'+encodeURIComponent(sid)+'/student-qr.png?v='+slot;}
+   clock.textContent=(p.enabled?'Live QR':'Preview QR · check-in disabled')+' · refreshes in '+(30-Math.floor(Date.now()/1000)%30)+'s';
+  };
+  if(state.qrTimer)clearInterval(state.qrTimer);
+  state.qrTimer=setInterval(updateInlineQr,1000);updateInlineQr();
+ }
+} 
 function openScheduleAttendance(slot=null){
  if(!state.classId)throw Error('Choose a class first');const date=state.selectedDay||dateISO(new Date());
  const start=slot?.start_local||'09:00';const end=slot?.end_local||'09:15';
