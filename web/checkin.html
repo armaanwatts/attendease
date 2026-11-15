@@ -12,12 +12,12 @@
 <section class="sheet">
 <p class="eyebrow">STUDENT CHECK-IN</p><h1>Mark your attendance.</h1>
 <p id="course" class="lede" aria-live="polite">Opening classroom QR…</p>
-<div class="steps" aria-label="Check-in progress"><span id="step1" class="current">1. Student ID</span><span id="step2">2. Email code</span><span id="step3">3. Selfie</span></div>
-<form id="id-form" hidden>
-<label class="label" for="student-id">Registered student ID</label>
-<input id="student-id" name="student_id" type="text" maxlength="50" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="Your student ID" required>
-<p class="help">Only the email your teacher assigned to this ID can receive the one-time code.</p>
-<button id="request-code" class="primary" type="submit">Send code to my registered email</button>
+<div class="steps" aria-label="Check-in progress"><span id="step1" class="current">1. Email</span><span id="step2">2. Email code</span><span id="step3">3. Selfie</span></div>
+<form id="email-form" hidden>
+<label class="label" for="student-email">Email assigned by your teacher</label>
+<input id="student-email" name="email" type="email" maxlength="254" inputmode="email" autocomplete="email" placeholder="you@college.edu" required>
+<p class="help">Only an email saved on this class roster can receive a code. You do not need an account.</p>
+<button id="request-code" class="primary" type="submit">Send verification code</button>
 </form>
 <form id="otp-form" hidden>
 <label class="label" for="otp">Enter six-digit email code</label>
@@ -35,7 +35,7 @@
 </form>
 <p id="countdown" class="timer" role="status"></p>
 <div id="result" class="notice" aria-live="polite" hidden></div>
-<div class="privacy"><strong>Privacy and fairness</strong><p>Your email code is sent only to the address assigned by your teacher. A selfie is not proof of physical presence, so teachers may check submissions. No student account or dashboard is needed.</p></div>
+<div class="privacy"><strong>Privacy and fairness</strong><p>Only an email assigned to you by your teacher can receive a code. A selfie is not proof of physical presence, so teachers may check submissions. No student account or dashboard is needed.</p></div>
 </section><footer>AttendEase · Classroom-first attendance</footer>
 </main><script defer src="/static/checkin.js"></script>
 </body></html>
