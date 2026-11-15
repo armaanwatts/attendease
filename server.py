@@ -1965,10 +1965,12 @@ async def request_student_checkin_code(req:Request):
         error('Email verification is not configured. Ask your teacher for manual attendance.',503)
     throttle_public(req,'checkin-otp-request',300,3600)
     d=await body(req)
-    student_id=clean_string(d.get('student_id',''),'Student ID',50).upper()
+    email=str(d.get('email','')).strip().lower()
+    if len(email)>254 or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email):
+        error('Enter your registered email address',400)
     ticket_str=d.get('ticket','')
-    # Prevent account enumeration: do not return student name or registered address.
-    generic={'ok':True,'message':'If your ID is on this class roster, a code was sent to its assigned email.'}
+    # Never disclose whether an email is on the teacher's roster.
+    generic={'ok':True,'message':'If this email is registered for this class, a verification code was sent.'}
     with db() as c:
         ticket=require_ticket(c,ticket_str)
         sess=one(c,'SELECT * FROM class_sessions WHERE id=?',(ticket['session_id'],))
@@ -1976,8 +1978,8 @@ async def request_student_checkin_code(req:Request):
             error('Attendance has ended',410)
         learner=one(c,'''SELECT l.id,le.email FROM learners l
                          JOIN enrolments e ON e.learner_id=l.id
-                         LEFT JOIN learner_emails le ON le.learner_id=l.id
-                         WHERE e.class_id=? AND UPPER(l.student_code)=?''',(sess['class_id'],student_id))
+                         JOIN learner_emails le ON le.learner_id=l.id
+                         WHERE e.class_id=? AND LOWER(le.email)=?''',(sess['class_id'],email))
         if not learner or not learner['email']:
             return generic
         prior=one(c,'SELECT COUNT(*) n FROM checkin_email_challenges WHERE session_id=? AND learner_id=? AND created_at>?',
@@ -2015,6 +2017,16 @@ async def verify_student_checkin_code(req:Request):
         ch=one(c,'SELECT * FROM checkin_email_challenges WHERE ticket_id=?',(ticket['id'],))
         if not ch or ch['verified_at'] or ch['attempts']>=5 or parse_time(ch['expires_at'])<=datetime.now(timezone.utc):
             error('Code expired or unavailable. Scan the classroom QR again.',401)
+        # Teacher reassignment of a roster email revokes any old OTP, even if an
+        # outstanding challenge was issued just before the address changed.
+        currently_allowed=one(c,'''SELECT l.id FROM learners l
+                                   JOIN enrolments e ON e.learner_id=l.id
+                                   JOIN learner_emails le ON le.learner_id=l.id
+                                   JOIN class_sessions s ON s.class_id=e.class_id
+                                   WHERE s.id=? AND l.id=? AND LOWER(le.email)=?''',
+                              (ticket['session_id'],ch['learner_id'],ch['recipient'].lower()))
+        if not currently_allowed:
+            error('Code expired or unavailable. Scan the classroom QR again.',401)
         c.execute('UPDATE checkin_email_challenges SET attempts=attempts+1 WHERE ticket_id=?',(ticket['id'],))
         if not hmac.compare_digest(ch['code_hash'],email_digest('class_checkin:'+ticket['id'],ch['recipient'],code)):
             error('Incorrect verification code',401)
@@ -2031,7 +2043,9 @@ async def submit_selfie_checkin(req:Request):
     d=await body(req)
     if d.get('consent') is not True:
         error('Please confirm the photo collection notice or request teacher-assisted attendance',400)
-    student_id=clean_string(d.get('student_id',''),'Registered student ID',50).strip().upper()
+    # Student identity is derived from the verified roster-bound email challenge.
+    # Student ID remains supported for synthetic, OTP-disabled test fixtures only.
+    student_id=(str(d.get('student_id') or '').strip().upper() if not STUDENT_EMAIL_OTP_REQUIRED else '')
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         try:
@@ -2044,14 +2058,20 @@ async def submit_selfie_checkin(req:Request):
             if not sess or sess['state'] not in ('open','scheduled') or datetime.now(timezone.utc)>parse_time(sess['ends_at']):
                 error('The classroom session has ended',410)
             check_workspace_writable(c,sess['workspace_id'])
-            # Case-insensitive roster matching without leaking student names to the public.
-            matched=rows(c,"""SELECT l.id FROM learners l JOIN enrolments e ON e.learner_id=l.id
-                           WHERE e.class_id=? AND UPPER(l.student_code)=?""",(sess['class_id'],student_id))
-            if len(matched)!=1:
-                error('Student ID not found on this class roster. Ask your teacher to assist.',403)
-            learner_id=matched[0]['id']
-            if STUDENT_EMAIL_OTP_REQUIRED and challenge['learner_id']!=learner_id:
-                error('Student identity does not match email verification',403)
+            if STUDENT_EMAIL_OTP_REQUIRED:
+                learner=one(c,'''SELECT l.id FROM learners l
+                                 JOIN enrolments e ON e.learner_id=l.id
+                                 JOIN learner_emails le ON le.learner_id=l.id
+                                 WHERE e.class_id=? AND l.id=? AND LOWER(le.email)=?''',
+                            (sess['class_id'],challenge['learner_id'],challenge['recipient'].lower()))
+                if not learner: error('Registered email no longer belongs to this class. Ask your teacher for help.',403)
+                learner_id=learner['id']
+            else:
+                # Legacy synthetic tests run with OTP verification disabled.
+                matched=rows(c,"""SELECT l.id FROM learners l JOIN enrolments e ON e.learner_id=l.id
+                               WHERE e.class_id=? AND UPPER(l.student_code)=?""",(sess['class_id'],student_id))
+                if len(matched)!=1: error('Student not found on this class roster',403)
+                learner_id=matched[0]['id']
             jpeg=normalise_selfie(d.get('image',''))
             old=one(c,'SELECT status,finalised,source FROM attendance WHERE session_id=? AND learner_id=?',
                     (sess['id'],learner_id))
