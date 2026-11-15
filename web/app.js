@@ -30,7 +30,7 @@ function notice(text,type=''){return `<div class="notice ${type}">${esc(text)}</
 function empty(title,sub=''){return `<div class="empty"><div class="big">◇</div><h3>${esc(title)}</h3><div class="small">${esc(sub)}</div></div>`}
 function pill(status){
  let str=String(status||'unconfirmed').toLowerCase();
- let color=/present|accepted|published|verified|personal|approved/.test(str)?'green':/absent|rejected/.test(str)?'red':/unconfirmed|pending|review|demo|scheduled|late/.test(str)?'amber':'blue';
+ let color=/present|accepted|published|verified|personal|approved/.test(str)?'green':/absent|rejected/.test(str)?'red':/unconfirmed|pending|review|demo|pilot|scheduled|late/.test(str)?'amber':'blue';
  return `<span class="pill ${color}">${esc(str.replaceAll('_',' '))}</span>`;
 }
 function memberRole(){return state.me?.workspaces?.find(w=>w.id===state.wid)?.base_role||'student'}
@@ -101,7 +101,7 @@ function renderShell(){
  <div class="sidebar-footer"><div class="small"><span class="online-dot ${navigator.onLine?'':'off'}"></span>${navigator.onLine?'Connected':'Offline'}</div><p class="muted tiny" style="margin-top:10px">Your classroom. Your attendance. Your control.</p></div>
  </aside><main class="main"><header class="topbar"><div class="actions">
  <select id="workspace-select" class="top-select" aria-label="Choose workspace">${(state.me?.workspaces||[]).map(item=>`<option value="${esc(item.id)}" ${item.id===state.wid?'selected':''}>${esc(item.name)}</option>`).join('')}</select>
- ${state.publicDemo?'':'<button class="btn ghost" data-click="new-workspace" title="Create workspace" aria-label="Create workspace">＋</button>'} <span class="pill ${w?.status==='demo'?'amber':'green'} hide-mobile">${esc(w?.status||'')}</span></div>
+ ${state.publicDemo?'':'<button class="btn ghost" data-click="new-workspace" title="Create workspace" aria-label="Create workspace">＋</button>'} <span class="pill ${['demo','pilot'].includes(w?.status)?'amber':'green'} hide-mobile">${esc(w?.status||'')}</span></div>
  <div class="topbar-right"><span class="muted tiny hide-mobile">${esc(state.me?.user?.name||'Offline')}</span><div class="avatar">${esc((state.me?.user?.name||'U')[0].toUpperCase())}</div><button data-click="logout" class="btn ghost" title="Sign out">↪</button></div>
  </header><div class="page">${state.publicDemo?`<div class="demo-banner" role="note">ATTENDEASE 2.0 · SUBMISSION DEMO · Synthetic data only. Shared changes can reset.</div>`:''}<div id="content"></div></div></main></div>`;
  // Mobile nav overrides side-menu default inline block.
@@ -141,7 +141,7 @@ async function pageOverview(dest){
  }
  dest.innerHTML=heading('Workspace overview',`Good to see you, ${state.me.user.name.split(' ')[0]}`,'Manage attendance, classes and student records in one place.')+
  `<div class="hero"><div><div class="eyebrow" style="color:#9fe9de">ATTENDANCE MADE SIMPLE</div><h2 style="font-size:1.65rem">Ready for your next class?</h2><p>Start a QR session, manage your roster or prepare a class for offline attendance.</p><p class="actions">${button('Create attendance session','new-session','green')} ${button('Prepare offline','nav:offline','outline')}</p></div><div class="hero-mark">✓</div></div>`+
- (d.workspace.status==='demo'?`<p style="margin-top:17px">${notice('This institution has not been verified. It is demo-only; do not import real student information.','warn')}</p>`:'')+
+ (d.workspace.status==='demo'?`<p style="margin-top:17px">${notice('This institution has not been verified. It is demo-only; do not import real student information.','warn')}</p>`:d.workspace.status==='pilot'?`<p style="margin-top:17px">${notice('University pilot active. Not independently institution-verified. Use only data you are authorised to manage; security review and MFA are not complete.','warn')}</p>`:'')+
  `<div class="grid three" style="margin-top:18px">${statCard(d.stats.classes,'Accessible classes','▦')}${statCard(d.stats.sessions,'Recent sessions','▣')}${statCard(d.stats.learners||'—','Workspace learners','♙')}</div>`+
  `<div class="section-head"><h2>Recent sessions</h2>${button('View all','nav:sessions','soft')}</div><div class="card">${d.recent_sessions.length?d.recent_sessions.map(s=>rowCard('▣',s.title,s.class_title+' · '+when(s.starts_at),pill(s.state),`session:${s.id}`)).join(''):empty('No sessions yet','Create a class and start a session.')}</div>`;
 }
@@ -233,7 +233,7 @@ async function pageSettings(dest){
  ${field('Reconciliation deadline (hours)','reconciliation_hours','number',w.reconciliation_hours,'min="1" max="168"')}
  ${field('IANA time zone','timezone','text',w.timezone)}<button class="btn primary" type="submit">Save changes</button></form>
  </div><div class="card"><h2>Workspace identity</h2><p><strong>${esc(w.name)}</strong></p><p class="small muted">Type: ${esc(w.kind)}<br>Verification: ${esc(w.status)}</p>
- ${notice(w.status==='demo'?'Verification pending: demo-only institutional workspace.':'Current workspace is available for real attendance records.',w.status==='demo'?'warn':'good')}</div></div>
+ ${notice(w.status==='demo'?'Verification pending: demo-only institutional workspace.':w.status==='pilot'?'University pilot active; independent institution verification and security review remain pending. Use only authorised data.':'Workspace active.',(w.status==='demo'||w.status==='pilot')?'warn':'good')}</div></div>
  <div class="section-head"><h2>Recent audit events</h2></div><div class="card">${audits.slice(0,30).map(a=>rowCard('◷',a.event,(a.actor||'System')+' · '+when(a.created_at))).join('')||empty('No audit events')}</div>`;
 }
 async function pageCheckin(dest){
@@ -353,7 +353,7 @@ async function openWorkspace(){
  <button class="btn primary" type="submit">Create workspace</button></form>`);
 }
 async function openCreateClass(){
- openModal(`<h2>Create class</h2><p class="muted small">Teachers must already have a workspace membership.</p><form data-form="new-class">
+ openModal(`<h2>Create class</h2><p class="muted small">Teachers must belong to this workspace. Leave the optional teacher email blank to assign yourself for now.</p><form data-form="new-class">
  ${field('Class name','title','text','','required')}${field('Class code','code','text','','required')}${field('Teacher email (optional)','teacher_email','email')}
  <button class="btn primary" type="submit">Create class</button></form>`);
 }
