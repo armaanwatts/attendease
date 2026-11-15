@@ -1,0 +1,7 @@
+
+.calendar-strip{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin:18px 0 24px}
+.day-tile{border:1px solid #dce3e1;border-radius:12px;padding:12px 5px;background:#fff;color:#233948;display:grid;justify-items:center;gap:5px;cursor:pointer;min-width:0}
+.day-tile span{font-size:10px;color:#60747b}.day-tile strong{font-size:19px}.day-tile small{font-size:10px;color:#536d67}
+.day-tile.active{background:#20483f;color:#fff;border-color:#20483f}.day-tile.active span,.day-tile.active small{color:#e0eee7}
+.calendar-month{grid-template-columns:repeat(7,minmax(0,1fr))}
+@media(max-width:550px){.calendar-strip{gap:4px}.day-tile{padding:9px 2px}.day-tile strong{font-size:16px}.calendar-month .day-tile small{font-size:9px}}

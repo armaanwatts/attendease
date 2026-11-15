@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def site(tmp_path,monkeypatch):
     monkeypatch.setenv('ATTENDEASE_DB',str(tmp_path / 'site.sqlite3'))
     monkeypatch.setenv('ATTENDEASE_DEMO_SEED','1')
+    monkeypatch.setenv('ATTENDEASE_SELFIE_CHECKIN_ENABLED', '1')
     monkeypatch.setenv('ATTENDEASE_PUBLIC_DEMO','1')
     sys.path.insert(0,str(ROOT))
     import server
@@ -49,19 +50,19 @@ def test_private_api_has_security_headers(site):
     assert 'geolocation=()' in r.headers['Permissions-Policy']
 
 
-def test_students_cannot_read_role_information(site):
+def test_student_accounts_are_not_usable(site):
     _,c=site
-    login(c,'student@attendease.local')
-    assert c.get('/api/workspaces/york-demo/roles').status_code==403
-    assert c.get('/api/workspaces/york-demo/appeals').status_code==200
-    assert c.get('/api/workspaces/york-demo/learners').status_code==200
+    r=post(c,'/api/auth/login',{'email':'student@attendease.local','password':'Demo123!'})
+    assert r.status_code==403
+    assert c.get('/api/workspaces/york-demo/roles').status_code==401
+    assert c.get('/api/workspaces/york-demo/learners').status_code==401
 
 
 def test_csv_formula_injection_is_sanitized(site):
     _,c=site
     login(c,'admin@attendease.local')
     added=post(c,'/api/workspaces/york-demo/learners',{
-      'name':'=CMD(42)','student_code':'=HYPERLINK("https://example.test")','class_id':'cs101'
+      'name':'=CMD(42)','student_code':'=HYPERLINK("https://example.test")','class_id':'cs101','registered_email':'formula-test@example.invalid'
     })
     assert added.status_code==200,added.text
     report=c.get('/api/workspaces/york-demo/reports.csv')
@@ -71,41 +72,11 @@ def test_csv_formula_injection_is_sanitized(site):
     assert report.headers['cache-control']=='no-store'
 
 
-def test_batch_rejects_malformed_entries_but_accepts_real_claim(site):
+def test_unauthed_teacher_data_and_qr_are_protected(site):
     _,c=site
-    login(c,'teacher@attendease.local')
-    token=c.get('/api/sessions/lecture-live').json()['token']
-    post(c,'/api/auth/logout')
-    login(c,'student@attendease.local')
-    cid=uuid.uuid4().hex
-    result=post(c,'/api/checkins/batch',{'items':['garbage',
-          {'token':token,'claim_id':cid},
-          {'token':'invalid','claim_id':uuid.uuid4().hex}]})
-    assert result.status_code==200,result.text
-    statuses=[r['status'] for r in result.json()['results']]
-    assert statuses==['rejected','accepted','rejected']
-    duplicate=post(c,'/api/checkins/batch',{'items':[{'token':token,'claim_id':cid}]}).json()
-    assert duplicate['results'][0]['duplicate'] is True
-
-
-def test_cross_workspace_rosters_and_qr_are_protected(site):
-    _,c=site
-    login(c,'student@attendease.local')
-    assert c.get('/api/sessions/lecture-live/qr.png').status_code==403
-    assert c.get('/api/workspaces/coach-space/overview').status_code==403
-    assert post(c,'/api/sessions/lecture-old/manual',{'learner_id':'learner-om','status':'present'}).status_code==403
-
-
-def test_manual_finalisation_cannot_be_overwritten_by_qr(site):
-    _,c=site
-    login(c,'teacher@attendease.local')
-    token=c.get('/api/sessions/lecture-old').json()['token']
-    post(c,'/api/auth/logout')
-    login(c,'student@attendease.local')
-    claimed=post(c,'/api/checkins',{'token':token,'claim_id':uuid.uuid4().hex})
-    assert claimed.status_code==200
-    assert claimed.json()['status']=='review'
-    assert 'finalised' in claimed.json()['reason'].lower()
+    assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==401
+    assert c.get('/api/workspaces/coach-space/overview').status_code==401
+    assert post(c,'/api/sessions/lecture-old/manual',{'learner_id':'learner-om','status':'present'}).status_code==401
 
 
 def test_csrf_missing_header_rejected(site):

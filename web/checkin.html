@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer"><meta name="theme-color" content="#f8f6f0">
+<link rel="stylesheet" href="/static/checkin.css">
+<title>AttendEase · Class attendance</title>
+</head>
+<body>
+<main class="page">
+<header class="brand"><img src="/static/logo-mark.webp" alt="" width="45" height="45">AttendEase <small>CLASSROOM ATTENDANCE</small></header>
+<section class="sheet">
+<p class="eyebrow">STUDENT CHECK-IN</p><h1>Mark your attendance.</h1>
+<p id="course" class="lede" aria-live="polite">Opening classroom QR…</p>
+<div class="steps" aria-label="Check-in progress"><span id="step1" class="current">1. Student ID</span><span id="step2">2. Email code</span><span id="step3">3. Selfie</span></div>
+<form id="id-form" hidden>
+<label class="label" for="student-id">Registered student ID</label>
+<input id="student-id" name="student_id" type="text" maxlength="50" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="Your student ID" required>
+<p class="help">Only the email your teacher assigned to this ID can receive the one-time code.</p>
+<button id="request-code" class="primary" type="submit">Send code to my registered email</button>
+</form>
+<form id="otp-form" hidden>
+<label class="label" for="otp">Enter six-digit email code</label>
+<input id="otp" type="text" minlength="6" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" required>
+<p class="help">The code is valid for five minutes and works only for this classroom check-in.</p>
+<button id="verify-code" class="primary" type="submit">Verify email and continue</button>
+</form>
+<form id="selfie-form" hidden>
+<div class="notice">Email verified. Please take a live selfie to finish your check-in.</div>
+<label class="label">Your live camera selfie</label>
+<div class="camera-frame"><video id="camera" playsinline autoplay muted hidden></video><img id="preview" alt="Your captured selfie" hidden><div id="camera-placeholder" class="camera-placeholder">◎<p>Your photo appears here. Gallery uploads are not accepted.</p></div></div>
+<div class="actions"><button type="button" class="secondary" id="open-camera">Open front camera</button><button type="button" class="secondary" id="capture" hidden>Take selfie</button><button type="button" class="secondary" id="retake" hidden>Retake</button></div>
+<div class="consent"><label><input type="checkbox" id="consent" required> I agree to this short-retention selfie being used for attendance. Only authorised staff can view it. I can request teacher-assisted attendance instead.</label></div>
+<button class="primary" id="submit" type="submit">Submit attendance</button>
+</form>
+<p id="countdown" class="timer" role="status"></p>
+<div id="result" class="notice" aria-live="polite" hidden></div>
+<div class="privacy"><strong>Privacy and fairness</strong><p>Your email code is sent only to the address assigned by your teacher. A selfie is not proof of physical presence, so teachers may check submissions. No student account or dashboard is needed.</p></div>
+</section><footer>AttendEase · Classroom-first attendance</footer>
+</main><script defer src="/static/checkin.js"></script>
+</body></html>

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv('ATTENDEASE_DB', str(tmp_path / 'integration.sqlite3'))
     monkeypatch.setenv('ATTENDEASE_DEMO_SEED', '1')
+    monkeypatch.setenv('ATTENDEASE_SELFIE_CHECKIN_ENABLED', '1')
     monkeypatch.setenv('ATTENDEASE_SIGNUPS_ENABLED', '1')
     sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1]))
     import server
@@ -39,30 +40,18 @@ def test_health_auth_csrf(env):
     assert c.get('/api/me').status_code==401
 
 
-def test_student_tenant_boundaries_and_qr(env):
+def test_student_accounts_are_retired_and_teachers_are_isolated(env):
     s,c=env
     login(c,'teacher@attendease.local')
     teacher_session=c.get('/api/sessions/lecture-live')
     assert teacher_session.status_code==200
-    token=teacher_session.json()['token']
-    assert c.get('/api/sessions/lecture-live/qr.png').headers['content-type']=='image/png'
+    assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==200
     assert c.get('/api/workspaces/coach-space/classes').status_code==403
     post(c,'/api/auth/logout')
-    login(c,'student@attendease.local')
-    assert c.get('/api/sessions/lecture-live').status_code==403
-    assert c.get('/api/workspaces/york-demo/my-attendance').status_code==200
-    first=post(c,'/api/checkins',{'token':token,'claim_id':'testcheckin123','device_at':'2026-10-01T00:00:00Z'})
-    assert first.status_code==200,first.text
-    assert first.json()['status']=='accepted'
-    second=post(c,'/api/checkins',{'token':token,'claim_id':'testcheckin123'})
-    assert second.json()['duplicate']
-    third=post(c,'/api/checkins',{'token':token,'claim_id':'testcheckin124'})
-    assert third.json()['status']=='review'
-    assert 'Already checked in' in third.json()['reason']
-    history=c.get('/api/workspaces/york-demo/my-attendance').json()
-    assert any(e['status']=='present' for e in history['entries'])
-    assert c.get('/api/workspaces/coach-space/my-attendance').status_code==403
-    assert c.get('/api/workspaces/york-demo/reports.csv').status_code==403
+    student_login=post(c,'/api/auth/login',{'email':'student@attendease.local','password':'Demo123!'})
+    assert student_login.status_code==403
+    assert c.get('/api/workspaces/york-demo/my-attendance').status_code==410
+    assert c.get('/api/workspaces/york-demo/reports.csv').status_code==401
 
 
 def test_teacher_manual_and_reconciliation(env):
@@ -76,21 +65,16 @@ def test_teacher_manual_and_reconciliation(env):
     assert post(c,'/api/sessions/lecture-old/manual',{'learner_id':'learner-om','status':'present'}).status_code==409
     # Student cannot alter anyone's attendance.
     post(c,'/api/auth/logout')
-    login(c,'student@attendease.local')
-    assert post(c,'/api/sessions/lecture-old/manual',{'learner_id':'learner-riya','status':'present'}).status_code==403
+    assert post(c,'/api/auth/login',{'email':'student@attendease.local','password':'Demo123!'}).status_code==403
+    assert post(c,'/api/sessions/lecture-old/manual',{'learner_id':'learner-riya','status':'present'}).status_code==401
 
 
-def test_appeal_and_institutional_review(env):
+def test_legacy_appeals_retained_but_students_cannot_sign_in(env):
     s,c=env
-    login(c,'student@attendease.local')
-    r=post(c,'/api/appeals',{'session_id':'lecture-old','reason':'I attended but was marked absent'})
-    assert r.status_code==200,r.text
-    aid=r.json()['id']
-    assert post(c,'/api/appeals',{'session_id':'lecture-old','reason':'duplicate appeal'}).status_code==409
-    post(c,'/api/auth/logout')
+    assert post(c,'/api/auth/login',{'email':'student@attendease.local','password':'Demo123!'}).status_code==403
     login(c,'governor@attendease.local')
-    r=post(c,f'/api/appeals/{aid}/review',{'decision':'approved','new_status':'present','reason':'Evidence reviewed'})
-    assert r.status_code==200,r.text
+    # Existing appeal records remain available to authorised staff for historical review.
+    assert c.get('/api/workspaces/york-demo/appeals').status_code==200
     assert c.get('/api/workspaces/york-demo/audit').status_code==200
 
 
