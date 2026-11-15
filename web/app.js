@@ -596,11 +596,34 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
  }catch(e){error(e)}finally{if(button)button.disabled=false}
 }
 window.addEventListener('change',async evt=>{
- if(evt.target.id==='workspace-select'){
-   stopCamera();state.wid=evt.target.value;state.page='overview';state.unlocked=null;
-   localStorage.setItem('ae_workspace',state.wid);await render();
- }
- if(evt.target.id==='roster-class'){state.rosterClass=evt.target.value;await render()}
+  if(evt.target.id==='workspace-select'){
+    const nextWid=evt.target.value;
+    if(!state.me?.workspaces?.some(w=>w.id===nextWid)){
+      evt.target.value=state.wid||'';
+      toast('You do not have access to that workspace.',true);
+      return;
+    }
+    if(nextWid===state.wid)return;
+    if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}
+    if(state.scanTimer){clearInterval(state.scanTimer);state.scanTimer=null}
+    if(state.scanStream?.getTracks){
+      state.scanStream.getTracks().forEach(track=>track.stop());
+      state.scanStream=null;
+    }
+    state.wid=nextWid;
+    state.page='overview';
+    state.classId=null;
+    state.rosterClass=null;
+    state.selectedSession=null;
+    state.selectedDay=null;
+    state.timetableSlots=[];
+    state.teacherClasses=[];
+    state.unlocked=null;
+    localStorage.setItem('ae_workspace',state.wid);
+    await render();
+    toast('Workspace switched successfully.');
+  }
+  if(evt.target.id==='roster-class'){state.rosterClass=evt.target.value;await render()}
 });
 document.addEventListener('click',handleClick);
 document.addEventListener('submit',handleSubmit);
