@@ -103,6 +103,7 @@ function renderShell(){
  <div class="sidebar-footer"><div class="small"><span class="online-dot ${navigator.onLine?'':'off'}"></span>${navigator.onLine?'Connected':'Offline'}</div><p class="muted tiny" style="margin-top:10px">Your classroom. Your attendance. Your control.</p></div>
  </aside><main class="main"><header class="topbar"><div class="actions">
  <select id="workspace-select" class="top-select" aria-label="Choose workspace">${(state.me?.workspaces||[]).map(item=>`<option value="${esc(item.id)}" ${item.id===state.wid?'selected':''}>${esc(item.name)}</option>`).join('')}</select>
+ ${(state.me?.workspaces||[]).length>1?'<button class="btn outline" data-click="switch-workspace" title="Switch to selected workspace">Switch</button>':''}
  ${state.publicDemo?'':'<button class="btn ghost" data-click="new-workspace" title="Create workspace" aria-label="Create workspace">＋</button>'} <span class="pill ${['demo','pilot'].includes(w?.status)?'amber':'green'} hide-mobile">${esc(w?.status||'')}</span></div>
  <div class="topbar-right"><span class="muted tiny hide-mobile">${esc(state.me?.user?.name||'Offline')}</span><div class="avatar">${esc((state.me?.user?.name||'U')[0].toUpperCase())}</div><button data-click="logout" class="btn ghost" title="Sign out">↪</button></div>
  </header><div class="page">${state.publicDemo?`<div class="demo-banner" role="note">ATTENDEASE 2.0 · SUBMISSION DEMO · Synthetic data only. Shared changes can reset.</div>`:''}<div id="content"></div></div></main></div>`;
@@ -443,6 +444,7 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
  const click=b.dataset.click;const [action,arg,arg2,arg3]=click.split(':');
  try{
   if(action==='close-modal'){closeModal();return}
+  if(action==='switch-workspace'){const el=$('#workspace-select');if(!el)throw Error('Workspace selector missing');el.dispatchEvent(new Event('change',{bubbles:true}));return}
   if(action==='nav'){if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}state.page=arg;state.selectedSession=null;await render();return}
   if(action==='refresh'){await render();return}
   if(action==='auth'){renderLogin(arg);return}
@@ -560,7 +562,7 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
   if(name==='setup'){result=await api('/api/setup/activate',{method:'POST',body:v});state.setupRequired=false;toast('Account activated. Sign in with your new password.');renderLogin('login');return}
   if(name==='recover'){result=await api('/api/auth/password-reset/request',{method:'POST',body:v});toast(result.message);renderLogin('reset');const el=$('[name=email]');if(el)el.value=v.email;return}
   if(name==='reset'){result=await api('/api/auth/password-reset/confirm',{method:'POST',body:v});toast('Password updated. Sign in with your new password.');renderLogin('login');return}
-  if(name==='login'){result=await api('/api/auth/login',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=state.me.workspaces[0]?.id;state.page='overview';toast('Signed in');await render();return}
+  if(name==='login'){result=await api('/api/auth/login',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=localStorage.getItem('ae_workspace')||state.me.workspaces[0]?.id;if(!dataWorkspace())state.wid=state.me.workspaces[0]?.id;state.page='overview';toast('Signed in');await render();return}
   if(name==='register'){result=await api('/api/auth/register',{method:'POST',body:v});toast(result.message);renderLogin();return}
   if(name==='new-workspace'){result=await api('/api/workspaces',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=result.id;localStorage.setItem('ae_workspace',state.wid);state.page='overview';closeModal();toast(result.status==='demo'?'Demo-only institutional workspace created':'Educator workspace created');await render();return}
   if(name==='new-timetable-slot'){await api(`/api/workspaces/${state.wid}/timetable`,{method:'POST',body:v});closeModal();toast('Weekly lesson added');await render();return}
