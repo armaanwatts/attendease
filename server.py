@@ -57,6 +57,7 @@ PUBLIC_DEMO = os.environ.get('ATTENDEASE_PUBLIC_DEMO', '0') == '1'
 SIGNUPS_ENABLED = os.environ.get('ATTENDEASE_SIGNUPS_ENABLED', '0') == '1'
 SELFIE_RETENTION_HOURS = min(72, max(1, int(os.environ.get('ATTENDEASE_SELFIE_RETENTION_HOURS', '48'))))
 SELFIE_CHECKIN_ENABLED = os.environ.get('ATTENDEASE_SELFIE_CHECKIN_ENABLED', '0') == '1'
+STUDENT_EMAIL_OTP_REQUIRED = os.environ.get('ATTENDEASE_STUDENT_EMAIL_OTP_REQUIRED', '1') == '1'
 
 QR_ROTATION_SECONDS = 30
 PUBLIC_LIMITS: dict[str, list[float]] = {}
@@ -72,6 +73,8 @@ PRODUCTION = os.environ.get('ATTENDEASE_PRODUCTION', '0') == '1'
 if PRODUCTION:
     if DEMO_SEED or PUBLIC_DEMO:
         raise RuntimeError('Production must not enable shared demo accounts or public demo mode.')
+    if not STUDENT_EMAIL_OTP_REQUIRED:
+        raise RuntimeError('Production student check-ins must require assigned-email OTP verification.')
     if not os.environ.get('ATTENDEASE_SECRET') or len(os.environ['ATTENDEASE_SECRET']) < 32:
         raise RuntimeError('Production requires a securely provisioned persistent application secret.')
     if not SECURE_COOKIE:
@@ -326,6 +329,11 @@ def init_db():
                 linked_user_id TEXT REFERENCES users(id), created_at TEXT NOT NULL,
                 UNIQUE(workspace_id,student_code)
             );
+            CREATE TABLE IF NOT EXISTS learner_emails (
+                learner_id TEXT PRIMARY KEY REFERENCES learners(id),
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                email TEXT NOT NULL, UNIQUE(workspace_id,email)
+            );
             CREATE TABLE IF NOT EXISTS enrolments (
                 class_id TEXT NOT NULL REFERENCES classes(id), learner_id TEXT NOT NULL REFERENCES learners(id),
                 PRIMARY KEY(class_id,learner_id)
@@ -344,6 +352,15 @@ def init_db():
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES class_sessions(id),
                 expires_at TEXT NOT NULL, used_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS checkin_email_challenges (
+                ticket_id TEXT PRIMARY KEY REFERENCES checkin_tickets(id),
+                session_id TEXT NOT NULL REFERENCES class_sessions(id),
+                learner_id TEXT NOT NULL REFERENCES learners(id),
+                recipient TEXT NOT NULL, code_hash TEXT NOT NULL,
+                expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                verified_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_checkin_email_session ON checkin_email_challenges(session_id,learner_id,created_at);
             CREATE TABLE IF NOT EXISTS selfie_checkins (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES class_sessions(id),
                 learner_id TEXT NOT NULL REFERENCES learners(id),
@@ -927,10 +944,14 @@ async def create_class(wid:str,req:Request):
     code=clean_string(d.get('code',''),'Code',32)
     teacher_email=(d.get('teacher_email') or '').strip().lower()
     with db() as c:
-        user=require_workspace(req,c,wid,'class.manage')
+        user=require_workspace(req,c,wid)
         check_workspace_writable(c,wid)
         teacher=user['id']
+        if membership(c,user['id'],wid)['base_role'] not in ('owner','admin','teacher'):
+            error('Teacher access required',403)
         if teacher_email:
+            if membership(c,user['id'],wid)['base_role']=='teacher' and not is_platform_superadmin(c,user['id']):
+                error('Only administrators can assign a new class to another teacher',403)
             found=one(c,'SELECT id FROM users WHERE email=?',(teacher_email,))
             if not found or not membership(c,found['id'],wid):
                 error('Teacher must already be a member of this workspace')
@@ -950,13 +971,14 @@ def list_learners(wid:str,req:Request,class_id:str|None=None):
         user=require_workspace(req,c,wid)
         if class_id:
             require_class(req,c,wid,class_id,'roster.view')
-            return rows(c,'''SELECT l.* FROM learners l JOIN enrolments e ON e.learner_id=l.id
+            return rows(c,'''SELECT l.*,le.email registered_email FROM learners l JOIN enrolments e ON e.learner_id=l.id
+                             LEFT JOIN learner_emails le ON le.learner_id=l.id
                              WHERE e.class_id=? AND l.workspace_id=? ORDER BY l.name''',(class_id,wid))
         if membership(c,user['id'],wid)['base_role']=='student':
             return rows(c,'SELECT * FROM learners WHERE workspace_id=? AND linked_user_id=?',(wid,user['id']))
         if not has_permission(c,user['id'],wid,'roster.manage'):
             error('Choose an assigned class to view its roster',403)
-        return rows(c,'SELECT * FROM learners WHERE workspace_id=? ORDER BY name',(wid,))
+        return rows(c,'SELECT l.*,le.email registered_email FROM learners l LEFT JOIN learner_emails le ON le.learner_id=l.id WHERE l.workspace_id=? ORDER BY l.name',(wid,))
 
 
 @app.post('/api/workspaces/{wid}/learners')
@@ -965,12 +987,18 @@ async def add_learner(wid:str,req:Request):
     name=clean_string(d.get('name',''),'Learner name')
     code=clean_string(d.get('student_code',''),'Student code',50)
     linked=(d.get('linked_email') or '').strip().lower()
+    registered_email=str(d.get('registered_email') or '').strip().lower()
+    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',registered_email) or len(registered_email)>254:
+        error('Assign a valid, unique student email address before creating a roster entry')
     if linked:
         error('Student accounts are no longer used. Add a roster-only student without a login.',400)
     class_id=d.get('class_id')
     with db() as c:
-        user=require_workspace(req,c,wid,'roster.manage')
+        user=require_workspace(req,c,wid)
         check_workspace_writable(c,wid)
+        if not class_id:
+            error('Select a class for this student',400)
+        require_class(req,c,wid,class_id,'roster.view')
         linked_id=None
         if linked:
             person=one(c,'SELECT * FROM users WHERE email=?',(linked,))
@@ -980,16 +1008,46 @@ async def add_learner(wid:str,req:Request):
             if one(c,'SELECT id FROM learners WHERE workspace_id=? AND linked_user_id=?',(wid,linked_id)):
                 error('This account is already linked to a learner profile',409)
         sid=uid()
+        c.execute('BEGIN IMMEDIATE')
         try:
             c.execute('INSERT INTO learners VALUES (?,?,?,?,?,?)',(sid,wid,name,code,linked_id,now()))
-        except sqlite3.IntegrityError:
-            error('Learner code is already in use',409)
-        if class_id:
+            c.execute('INSERT INTO learner_emails VALUES (?,?,?)',(sid,wid,registered_email))
             cls=one(c,'SELECT id FROM classes WHERE id=? AND workspace_id=?',(class_id,wid))
-            if not cls: error('Unknown class')
+            if not cls: error('Unknown class',404)
             c.execute('INSERT INTO enrolments VALUES (?,?)',(class_id,sid))
-        audit(c,wid,user['id'],'learner.created',{'learner_id':sid,'class_id':class_id})
+            audit(c,wid,user['id'],'learner.created',{'learner_id':sid,'class_id':class_id,'email_assigned':True})
+            c.execute('COMMIT')
+        except sqlite3.IntegrityError:
+            c.execute('ROLLBACK')
+            error('Student ID or assigned email is already in use',409)
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
         return {'id':sid}
+
+
+@app.post('/api/workspaces/{wid}/learners/{learner_id}/registered-email')
+async def update_registered_email(wid:str,learner_id:str,req:Request):
+    d=await body(req)
+    email=str(d.get('email','')).strip().lower()
+    cid=clean_string(d.get('class_id',''),'Class ID',80)
+    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email) or len(email)>254:
+        error('Enter a valid assigned email address')
+    with db() as c:
+        user,cl=require_class(req,c,wid,cid,'roster.view')
+        check_workspace_writable(c,wid)
+        learner=one(c,'SELECT l.id FROM learners l JOIN enrolments e ON e.learner_id=l.id WHERE l.id=? AND l.workspace_id=? AND e.class_id=?',(learner_id,wid,cid))
+        if not learner: error('Student not enrolled in this class',404)
+        existing=one(c,'SELECT learner_id FROM learner_emails WHERE learner_id=?',(learner_id,))
+        try:
+            if existing:
+                c.execute('UPDATE learner_emails SET email=? WHERE learner_id=?',(email,learner_id))
+            else:
+                c.execute('INSERT INTO learner_emails VALUES (?,?,?)',(learner_id,wid,email))
+        except sqlite3.IntegrityError:
+            error('Email address is already assigned to another student in this workspace',409)
+        audit(c,wid,user['id'],'roster.email_updated',{'learner_id':learner_id,'class_id':cid})
+    return {'ok':True}
 
 
 @app.post('/api/workspaces/{wid}/enrol')
@@ -1054,8 +1112,8 @@ def get_session(sid:str,req:Request):
         user,s=require_session(req,c,sid,'class.view')
         ws=one(c,'SELECT grace_hours FROM workspaces WHERE id=?',(s['workspace_id'],))
         ch=one(c,'SELECT nonce FROM challenges WHERE session_id=?',(sid,))
-        roster=rows(c,'''SELECT l.id,l.name,l.student_code,a.status,a.source,a.finalised FROM enrolments e
-                         JOIN learners l ON e.learner_id=l.id LEFT JOIN attendance a
+        roster=rows(c,'''SELECT l.id,l.name,l.student_code,le.email registered_email,a.status,a.source,a.finalised FROM enrolments e
+                         JOIN learners l ON e.learner_id=l.id LEFT JOIN learner_emails le ON le.learner_id=l.id LEFT JOIN attendance a
                            ON a.session_id=? AND a.learner_id=l.id
                          WHERE e.class_id=? ORDER BY l.name''',(sid,s['class_id']))
         claims=rows(c,'SELECT learner_id,status,reason,received_at FROM claims WHERE session_id=? ORDER BY received_at DESC',(sid,))
@@ -1604,6 +1662,26 @@ def erase_expired_photos(c):
     c.execute('DELETE FROM checkin_tickets WHERE expires_at<?',(now(),))
 
 
+@app.get('/api/sessions/{sid}/projector-status')
+def projector_status(sid:str,req:Request):
+    with db() as c:
+        user,s=require_session(req,c,sid,'class.view')
+        total=one(c,'SELECT COUNT(*) n FROM enrolments WHERE class_id=?',(s['class_id'],))['n']
+        summary=rows(c,'SELECT status,COUNT(*) n FROM selfie_checkins WHERE session_id=? GROUP BY status',(sid,))
+        groups={r['status']:r['n'] for r in summary}
+        return {'title':s['title'],'starts_at':s['starts_at'],'ends_at':s['ends_at'],
+                'total':total,'checked_in':groups.get('provisional',0)+groups.get('confirmed',0),
+                'flagged':groups.get('flagged',0),'closed':datetime.now(timezone.utc)>parse_time(s['ends_at']),
+                'enabled':SELFIE_CHECKIN_ENABLED and EMAIL_ENABLED}
+
+
+@app.get('/projector/{sid}')
+def projector_page(sid:str,req:Request):
+    with db() as c:
+        require_session(req,c,sid,'class.view')
+    return FileResponse(WEB/'projector.html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+
+
 @app.get('/api/sessions/{sid}/student-qr.png')
 def student_qr_image(sid:str,req:Request):
     require_selfie_feature()
@@ -1628,15 +1706,79 @@ def start_public_checkin(req:Request,t:str=''):
     with db() as c:
         s=require_rotating_qr(c,t)
         ticket_id=uid()
-        expire=int(time.time())+180
+        expire=min(int(time.time())+720,int(parse_time(s['ends_at']).timestamp()))
         until=datetime.fromtimestamp(expire,timezone.utc).isoformat(timespec='seconds')
         erase_expired_photos(c)
         c.execute('INSERT INTO checkin_tickets VALUES (?,?,?,NULL)',(ticket_id,s['id'],until))
         text=f'AE-T3:{ticket_id}:{expire}'
         tag=hmac.new(APP_SECRET,('student-ticket|'+text).encode(),hashlib.sha256).hexdigest()
         return {'ticket':f'{text}:{tag}','session_title':s['title'],
-                'expires_in_seconds':180,'photo_required':True,
+                'expires_in_seconds':max(1,expire-int(time.time())),'photo_required':True,'otp_required':STUDENT_EMAIL_OTP_REQUIRED,
                 'notice':'Selfie is reviewed only by authorised staff and removed after the retention period. A selfie is not proof of physical presence. Ask your teacher for a manual alternative.'}
+
+
+@app.post('/api/public/checkin/request-code')
+async def request_student_checkin_code(req:Request):
+    require_selfie_feature()
+    if not EMAIL_ENABLED:
+        error('Email verification is not configured. Ask your teacher for manual attendance.',503)
+    throttle_public(req,'checkin-otp-request',300,3600)
+    d=await body(req)
+    student_id=clean_string(d.get('student_id',''),'Student ID',50).upper()
+    ticket_str=d.get('ticket','')
+    # Prevent account enumeration: do not return student name or registered address.
+    generic={'ok':True,'message':'If your ID is on this class roster, a code was sent to its assigned email.'}
+    with db() as c:
+        ticket=require_ticket(c,ticket_str)
+        sess=one(c,'SELECT * FROM class_sessions WHERE id=?',(ticket['session_id'],))
+        if not sess or datetime.now(timezone.utc)>parse_time(sess['ends_at']):
+            error('Attendance has ended',410)
+        learner=one(c,'''SELECT l.id,le.email FROM learners l
+                         JOIN enrolments e ON e.learner_id=l.id
+                         LEFT JOIN learner_emails le ON le.learner_id=l.id
+                         WHERE e.class_id=? AND UPPER(l.student_code)=?''',(sess['class_id'],student_id))
+        if not learner or not learner['email']:
+            return generic
+        prior=one(c,'SELECT COUNT(*) n FROM checkin_email_challenges WHERE session_id=? AND learner_id=? AND created_at>?',
+                  (sess['id'],learner['id'],(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(timespec='seconds')))
+        if prior and prior['n']>=3:
+            error('Too many verification requests. Ask your teacher for assistance.',429)
+        if one(c,'SELECT id FROM selfie_checkins WHERE session_id=? AND learner_id=?',(sess['id'],learner['id'])):
+            error('Attendance was already submitted. Ask your teacher for assistance.',409)
+        code=f'{secrets.randbelow(1000000):06d}'
+        code_hash=email_digest('class_checkin:'+ticket['id'],learner['email'],code)
+        expires=min(datetime.now(timezone.utc)+timedelta(minutes=5),parse_time(ticket['expires_at']))
+        c.execute('DELETE FROM checkin_email_challenges WHERE ticket_id=?',(ticket['id'],))
+        c.execute('INSERT INTO checkin_email_challenges VALUES (?,?,?,?,?,?,0,NULL,?)',
+                  (ticket['id'],sess['id'],learner['id'],learner['email'],code_hash,
+                   expires.isoformat(timespec='seconds'),now()))
+    try:
+        await asyncio.to_thread(deliver_email_sync,learner['email'],'Your AttendEase classroom code',
+                                f'Your classroom verification code is {code}. It expires in 5 minutes. Never share it.')
+    except Exception:
+        with db() as c:
+            c.execute('DELETE FROM checkin_email_challenges WHERE ticket_id=?',(ticket['id'],))
+        error('Unable to deliver the verification email. Ask your teacher for help.',503)
+    return generic
+
+
+@app.post('/api/public/checkin/verify-code')
+async def verify_student_checkin_code(req:Request):
+    require_selfie_feature()
+    throttle_public(req,'checkin-otp-verify',1200,3600)
+    d=await body(req)
+    code=str(d.get('code','')).strip()
+    if not re.fullmatch(r'\d{6}',code): error('Enter your six-digit verification code',400)
+    with db() as c:
+        ticket=require_ticket(c,d.get('ticket',''))
+        ch=one(c,'SELECT * FROM checkin_email_challenges WHERE ticket_id=?',(ticket['id'],))
+        if not ch or ch['verified_at'] or ch['attempts']>=5 or parse_time(ch['expires_at'])<=datetime.now(timezone.utc):
+            error('Code expired or unavailable. Scan the classroom QR again.',401)
+        c.execute('UPDATE checkin_email_challenges SET attempts=attempts+1 WHERE ticket_id=?',(ticket['id'],))
+        if not hmac.compare_digest(ch['code_hash'],email_digest('class_checkin:'+ticket['id'],ch['recipient'],code)):
+            error('Incorrect verification code',401)
+        c.execute('UPDATE checkin_email_challenges SET verified_at=? WHERE ticket_id=?',(now(),ticket['id']))
+    return {'ok':True,'message':'Email verified. You can now take your selfie.'}
 
 
 @app.post('/api/public/checkin')
@@ -1649,11 +1791,14 @@ async def submit_selfie_checkin(req:Request):
     if d.get('consent') is not True:
         error('Please confirm the photo collection notice or request teacher-assisted attendance',400)
     student_id=clean_string(d.get('student_id',''),'Registered student ID',50).strip().upper()
-    jpeg=normalise_selfie(d.get('image',''))
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         try:
             ticket=require_ticket(c,d.get('ticket',''))
+            if STUDENT_EMAIL_OTP_REQUIRED:
+                challenge=one(c,'SELECT * FROM checkin_email_challenges WHERE ticket_id=?',(ticket['id'],))
+                if not challenge or not challenge['verified_at'] or parse_time(challenge['expires_at'])<=datetime.now(timezone.utc):
+                    error('Verify the one-time code sent to your registered email before taking a selfie',403)
             sess=one(c,'SELECT * FROM class_sessions WHERE id=?',(ticket['session_id'],))
             if not sess or sess['state'] not in ('open','scheduled') or datetime.now(timezone.utc)>parse_time(sess['ends_at']):
                 error('The classroom session has ended',410)
@@ -1664,6 +1809,9 @@ async def submit_selfie_checkin(req:Request):
             if len(matched)!=1:
                 error('Student ID not found on this class roster. Ask your teacher to assist.',403)
             learner_id=matched[0]['id']
+            if STUDENT_EMAIL_OTP_REQUIRED and challenge['learner_id']!=learner_id:
+                error('Student identity does not match email verification',403)
+            jpeg=normalise_selfie(d.get('image',''))
             old=one(c,'SELECT status,finalised,source FROM attendance WHERE session_id=? AND learner_id=?',
                     (sess['id'],learner_id))
             existing=one(c,'SELECT id FROM selfie_checkins WHERE session_id=? AND learner_id=?',(sess['id'],learner_id))

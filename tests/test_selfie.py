@@ -21,6 +21,8 @@ def teacher_site(tmp_path, monkeypatch):
     monkeypatch.delenv('DATABASE_URL',raising=False)
     monkeypatch.delenv('ATTENDEASE_PILOT_WORKSPACE_ID',raising=False)
     monkeypatch.setenv('ATTENDEASE_PRODUCTION','0')
+    # Regression for the old, non-production synthetic demonstration path only.
+    monkeypatch.setenv('ATTENDEASE_STUDENT_EMAIL_OTP_REQUIRED','0')
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     import server
     importlib.reload(server)
