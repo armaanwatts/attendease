@@ -345,6 +345,7 @@ async function pageSettings(dest){
  ${field('IANA time zone','timezone','text',w.timezone)}<button class="btn primary" type="submit">Save changes</button></form>
  </div><div class="card"><h2>Workspace identity</h2><p><strong>${esc(w.name)}</strong></p><p class="small muted">Type: ${esc(w.kind)}<br>Verification: ${esc(w.status)}</p>
  ${notice(w.status==='demo'?'Verification pending: demo-only institutional workspace.':w.status==='pilot'?'Pilot is active for authorised use; external institutional verification and security controls remain pending.':'Workspace active.',(w.status==='demo'||w.status==='pilot')?'warn':'good')}</div></div>
+ ${isSuperadmin()?'<div class="section-head"><h2>Resend email diagnostics</h2></div><div class="card"><p class="muted small">Test delivery to your own Super Admin email, separately from student QR and selfie attendance. No one-time code or API key is displayed.</p><button class="btn primary" data-click="test-resend-email">Send test email to my account</button></div>':''}
  <div class="section-head"><h2>Recent audit events</h2></div><div class="card">${audits.slice(0,30).map(a=>rowCard('◷',a.event,(a.actor||'System')+' · '+when(a.created_at))).join('')||empty('No audit events')}</div>`;
 }
 async function pageOffline(dest){
@@ -446,6 +447,7 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='close-modal'){closeModal();return}
   if(action==='switch-workspace'){const el=$('#workspace-select');if(!el)throw Error('Workspace selector missing');el.dispatchEvent(new Event('change',{bubbles:true}));return}
   if(action==='nav'){if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}state.page=arg;state.selectedSession=null;await render();return}
+  if(action==='test-resend-email'){const result=await api(`/api/workspaces/${encodeURIComponent(state.wid)}/admin/test-email`,{method:'POST',body:{}});toast(result.message);return}
   if(action==='refresh'){await render();return}
   if(action==='auth'){renderLogin(arg);return}
   if(action==='send-owner-email-code'){const email=$('[name=email]')?.value;const code=$('[name=code]')?.value;await api('/api/setup/email-code',{method:'POST',body:{email,code}});toast('Verification code requested. Check your email.');return}
