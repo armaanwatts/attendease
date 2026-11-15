@@ -554,6 +554,11 @@ def require_user(req, c):
 def membership(c, uid_, wid):
     return one(c, 'SELECT * FROM memberships WHERE workspace_id=? AND user_id=? AND active=1',(wid,uid_))
 
+
+def is_platform_superadmin(c, user_id):
+    # Platform authority never creates silent access to a different workspace.
+    return bool(one(c, "SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'", (user_id,)))
+
 BASE_PERMISSIONS = {
     'owner': {'*'},
     'admin': {'*'},
@@ -571,6 +576,9 @@ def has_permission(c, user_id, wid, perm, class_id=None):
     member = membership(c,user_id,wid)
     if not member:
         return False
+    # Super Admin can authorise internal actions in workspaces where they are a member.
+    if is_platform_superadmin(c, user_id):
+        return True
     base = member['base_role']
     if '*' in BASE_PERMISSIONS[base]:
         return True
@@ -1296,7 +1304,10 @@ async def review_appeal(aid:str,req:Request):
         s=one(c,'SELECT * FROM class_sessions WHERE id=?',(a['session_id'],))
         user=require_workspace(req,c,a['workspace_id'],'appeals.review',s['class_id'])
         rec=one(c,'SELECT * FROM attendance WHERE session_id=? AND learner_id=?',(a['session_id'],a['learner_id']))
-        if rec and rec['decided_by']==user['id'] and one(c,'SELECT kind FROM workspaces WHERE id=?',(a['workspace_id'],))['kind']!='educator':
+        is_self_review = bool(rec and rec['decided_by']==user['id'] and
+                              one(c,'SELECT kind FROM workspaces WHERE id=?',(a['workspace_id'],))['kind']!='educator')
+        superadmin_override = is_self_review and is_platform_superadmin(c,user['id'])
+        if is_self_review and not superadmin_override:
             error('Appeal must be reviewed by a different authorised person',403)
         if decision=='approved':
             target=d.get('new_status')
@@ -1310,7 +1321,8 @@ async def review_appeal(aid:str,req:Request):
                      'learner_id':a['learner_id'],'previous':rec['status'] if rec else 'unconfirmed',
                      'new':target,'appeal':aid,'reason':reason})
         c.execute('UPDATE appeals SET status=?,decision=?,decided_by=? WHERE id=?',(decision,reason,user['id'],aid))
-        audit(c,a['workspace_id'],user['id'],'appeal.reviewed',{'appeal_id':aid,'decision':decision,'reason':reason})
+        audit(c,a['workspace_id'],user['id'],'appeal.reviewed',{'appeal_id':aid,'decision':decision,'reason':reason,
+                                                              'superadmin_override':superadmin_override})
         return {'ok':True}
 
 
@@ -1340,6 +1352,32 @@ def report_csv(wid:str,req:Request):
         return Response(content=out.getvalue(),media_type='text/csv; charset=utf-8',
                         headers={'Content-Disposition':'attachment; filename="attendease-attendance.csv"',
                                  'Cache-Control':'no-store'})
+
+
+@app.get('/api/workspaces/{wid}/admin/approvals')
+def superadmin_approval_queue(wid: str, req: Request):
+    """Internal approval queue, scoped to the member workspace; no photos or consent bypass."""
+    with db() as c:
+        user = require_workspace(req,c,wid)
+        if not is_platform_superadmin(c,user['id']):
+            error('Platform Super Admin role required',403)
+        drafts = rows(c, """SELECT d.id,d.name,d.created_by,d.created_at,u.name author
+                           FROM role_drafts d JOIN users u ON u.id=d.created_by
+                           WHERE d.workspace_id=? AND d.status='pending' ORDER BY d.created_at""", (wid,))
+        appeals = rows(c, """SELECT a.id,a.session_id,a.learner_id,a.reason,a.created_at,
+                            l.name learner_name,s.title session_title
+                            FROM appeals a JOIN class_sessions s ON s.id=a.session_id
+                            JOIN learners l ON l.id=a.learner_id
+                            WHERE a.workspace_id=? AND a.status='open'
+                            ORDER BY a.created_at""", (wid,))
+        selfie_queue = rows(c, """SELECT sc.id,sc.session_id,sc.status,sc.created_at,
+                                  l.name learner_name,l.student_code,s.title session_title
+                                  FROM selfie_checkins sc JOIN class_sessions s ON s.id=sc.session_id
+                                  JOIN learners l ON l.id=sc.learner_id
+                                  WHERE s.workspace_id=? AND sc.status IN ('provisional','flagged')
+                                  ORDER BY sc.created_at""", (wid,))
+        return {'role_drafts':drafts,'appeals':appeals,'selfie_checkins':selfie_queue,
+                'notice':'Approvals apply only to internal workspace workflows. Privacy consent and independent institution verification are never implied.'}
 
 
 @app.get('/api/workspaces/{wid}/roles')
@@ -1380,12 +1418,8 @@ def publish_role(did:str,req:Request):
         if not d or d['status']!='pending':error('Draft not pending',404)
         user=require_workspace(req,c,d['workspace_id'],'roles.publish')
         is_self_approval = user['id'] == d['created_by']
-        is_workspace_creator = bool(one(c, 'SELECT id FROM workspaces WHERE id=? AND owner_id=?',
-                                         (d['workspace_id'], user['id'])))
-        is_platform_superadmin = bool(one(c, "SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'",
-                                          (user['id'],)))
-        owner_superadmin_override = is_self_approval and is_workspace_creator and is_platform_superadmin
-        if is_self_approval and not owner_superadmin_override:
+        superadmin_override = is_self_approval and is_platform_superadmin(c, user['id'])
+        if is_self_approval and not superadmin_override:
             error('Draft author cannot approve their own change',403)
         if d['role_id']:
             current=one(c,'SELECT version FROM custom_roles WHERE id=?',(d['role_id'],))
@@ -1401,7 +1435,7 @@ def publish_role(did:str,req:Request):
         c.execute('UPDATE role_drafts SET status=?,reviewed_by=? WHERE id=?',('published',user['id'],did))
         audit(c,d['workspace_id'],user['id'],'role.published',{'role_id':rid,'version':v,'draft_id':did,
                                                                    'self_approved':is_self_approval,
-                                                                   'owner_superadmin_override':owner_superadmin_override})
+                                                                   'superadmin_override':superadmin_override})
         return {'role_id':rid,'version':v}
 
 
@@ -1417,13 +1451,15 @@ async def assign_role(wid:str,req:Request):
         cid=d.get('class_id') or ''
         if cid and not one(c,'SELECT id FROM classes WHERE id=? AND workspace_id=?',(cid,wid)):
             error('Class not found')
-        if target==user['id']:
+        superadmin_override = target == user['id'] and is_platform_superadmin(c,user['id'])
+        if target==user['id'] and not superadmin_override:
             error('Self-assignment of custom permissions is prohibited',403)
         for permission in json.loads(role['permissions']):
             if not has_permission(c,user['id'],wid,permission,cid or None):
                 error(f'Cannot delegate permission you do not hold: {permission}',403)
         c.execute('INSERT OR IGNORE INTO custom_role_assignments VALUES (?,?,?,?)',(wid,target,role['id'],cid))
-        audit(c,wid,user['id'],'role.assigned',{'role_id':role['id'],'user_id':target,'class_id':cid})
+        audit(c,wid,user['id'],'role.assigned',{'role_id':role['id'],'user_id':target,'class_id':cid,
+                                                'superadmin_override':superadmin_override})
         return {'ok':True}
 
 
@@ -1713,7 +1749,8 @@ async def review_selfie_checkin(checkin_id:str,req:Request):
                          decided_by=?,updated_at=? WHERE session_id=? AND learner_id=? AND finalised=0""",
                       (user['id'],now(),s['id'],row['learner_id']))
         audit(c,s['workspace_id'],user['id'],'checkin.selfie_reviewed',
-              {'checkin_id':checkin_id,'decision':decision,'reason':note})
+              {'checkin_id':checkin_id,'decision':decision,'reason':note,
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
         return {'ok':True,'status':next_status}
 
 
@@ -1737,7 +1774,8 @@ def finalize_provisional_selfies(sid:str,req:Request):
             c.execute('UPDATE selfie_checkins SET status=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=?',
                       ('confirmed',user['id'],now(),'Teacher batch finalisation of valid provisional submissions',entry['id']))
         audit(c,s['workspace_id'],user['id'],'checkin.selfie_batch_finalized',
-              {'session_id':sid,'count':len(todo),'basis':'valid_submission_not_presence_proof'})
+              {'session_id':sid,'count':len(todo),'basis':'valid_submission_not_presence_proof',
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
         return {'ok':True,'confirmed':len(todo)}
 
 @app.get('/checkin')
@@ -1766,7 +1804,8 @@ async def amend_finalized_attendance(sid:str,learner_id:str,req:Request):
                   (status,user['id'],now(),sid,learner_id))
         audit(c,s['workspace_id'],user['id'],'attendance.amended',
               {'session_id':sid,'learner_id':learner_id,'previous':existing['status'],
-               'new':status,'reason':reason,'prior_source':existing['source']})
+               'new':status,'reason':reason,'prior_source':existing['source'],
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
         return {'ok':True,'status':status}
 
 

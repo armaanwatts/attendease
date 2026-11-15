@@ -34,7 +34,8 @@ function pill(status){
  return `<span class="pill ${color}">${esc(str.replaceAll('_',' '))}</span>`;
 }
 function memberRole(){return state.me?.workspaces?.find(w=>w.id===state.wid)?.base_role||'teacher'}
-function hasAdmin(){return ['owner','admin'].includes(memberRole())}
+function isSuperadmin(){return state.me?.platform_role==='superadmin'}
+function hasAdmin(){return ['owner','admin'].includes(memberRole())||isSuperadmin()}
 function workspace(){return state.me?.workspaces?.find(w=>w.id===state.wid)}
 function openModal(html){const m=document.createElement('div');m.className='modal-backdrop';m.innerHTML=`<div class="modal" role="dialog" aria-modal="true"><div class="actions right" style="justify-content:end"><button class="btn ghost" data-click="close-modal" aria-label="Close">✕</button></div>${html}</div>`;document.body.append(m);return m}
 function closeModal(){document.querySelector('.modal-backdrop')?.remove()}
@@ -96,7 +97,8 @@ function renderShell(){
  const tabs=[
  ['overview','⌂','Overview'],['classes','▦','Classes'],['sessions','▣','Sessions'],
  ['learners','♙','Roster'],['reports','▥','Reports'],['offline','⇅','Offline'],
- ...(hasAdmin()?[['roles','♧','Roles'],['settings','⚙','Settings']]:[])
+ ...(hasAdmin()?[['roles','♧','Roles'],['settings','⚙','Settings']]:[]),
+ ...(isSuperadmin()?[['approvals','✓','Approvals']]:[])
  ];
  if(!tabs.some(x=>x[0]===state.page))state.page='overview';
  app.innerHTML=`<div class="layout"><aside class="sidebar">
@@ -126,6 +128,7 @@ async function render(){
   else if(state.page==='learners')await pageLearners(dest);
   else if(state.page==='reports')await pageReports(dest);
   else if(state.page==='roles')await pageRoles(dest);
+  else if(state.page==='approvals')await pageSuperadminApprovals(dest);
   else if(state.page==='settings')await pageSettings(dest);
   else if(state.page==='offline')await pageOffline(dest);
  }catch(e){dest.innerHTML=heading('Something went wrong','Unable to load this view')+notice(e.message,'danger')+`<p>${button('Try again','refresh','primary')}</p>`;}
@@ -205,12 +208,24 @@ async function pageReports(dest){
  <div class="section-head"><h2>Export</h2></div><div class="card"><h3>Attendance CSV</h3><p class="muted small">Contains accessible classes, sessions, learners, status and source. Unconfirmed records remain visible.</p><a class="btn primary" href="/api/workspaces/${encodeURIComponent(state.wid)}/reports.csv">↓ Export CSV</a></div>
  <div class="section-head"><h2>Data integrity</h2></div>${notice('Reports represent recorded attendance outcomes, not independently verified physical presence. Student percentage ranges are provisional until all required sessions are reconciled.','warn')}`;
 }
+async function pageSuperadminApprovals(dest){
+ if(!isSuperadmin())throw Error('Platform Super Admin privileges required');
+ const pending=await api(`/api/workspaces/${state.wid}/admin/approvals`);
+ state.appeals=pending.appeals;
+ const drafts=pending.role_drafts, appeals=pending.appeals, selfies=pending.selfie_checkins;
+ dest.innerHTML=heading('Platform Super Admin','Approval centre','Approve internal changes without a second approver. Each decision is logged and only applies to your current workspace.')+
+ `<div class="grid three">${statCard(drafts.length,'Role drafts','♧')}${statCard(appeals.length,'Open corrections','⚖')}${statCard(selfies.filter(s=>s.status==='flagged').length,'Flagged selfies','⚑')}</div>`+
+ `<div class="section-head"><h2>Role drafts</h2></div><div class="card">${drafts.map(d=>`<div class="list-row"><div><strong>${esc(d.name)}</strong><div class="muted tiny">${esc(d.author)} · ${when(d.created_at)}</div></div>${button('Publish',`publish:${d.id}`,'primary')}</div>`).join('')||empty('No pending role drafts')}</div>`+
+ `<div class="section-head"><h2>Attendance corrections</h2></div><div class="card">${appeals.map(a=>`<div class="list-row"><div><strong>${esc(a.learner_name)} · ${esc(a.session_title)}</strong><div class="muted tiny">${esc(a.reason)}</div></div>${button('Review',`review-appeal:${a.id}`,'primary')}</div>`).join('')||empty('No open correction requests')}</div>`+
+ `<div class="section-head"><h2>Student selfie submissions</h2></div><div class="card">${selfies.map(item=>`<div class="list-row"><div><strong>${esc(item.learner_name)} · ${esc(item.session_title)}</strong><div class="muted tiny">${esc(item.student_code)} · ${esc(item.status)} · ${when(item.created_at)}</div></div>${button('Open session',`session:${item.session_id}`,'outline')}</div>`).join('')||empty('No submissions awaiting review')}</div>`+
+ `<p class="notice warn" style="margin-top:20px">Super Admin may approve app workflows, but cannot waive student selfie consent, independent university authorisation, retention policy or session timing. Flagged selfies must be checked individually before confirmation.</p>`;
+}
 async function pageRoles(dest){
  const data=await api(`/api/workspaces/${state.wid}/roles`);
  const members=await api(`/api/workspaces/${state.wid}/members`);
  const drafts=data.drafts.map(d=>({...d,permissions:JSON.parse(d.permissions)}));
  state.rolesData={...data,drafts,members};
- dest.innerHTML=heading('Governance','Custom roles & permissions','Institution administrators manage roles; founding Super Admin workspace owners can publish their own drafts with an audit trail.')+
+ dest.innerHTML=heading('Governance','Custom roles & permissions','Platform Super Admins can publish any draft in their member workspaces, including their own, with audit logging.')+
  `<div class="section-head"><h2>Published roles</h2>${button('+ Draft role','new-role','primary')}</div>
  <div class="card">${data.roles.map(r=>rowCard('♧',r.name,`Version ${r.version} · ${r.permissions.length} permissions`,pill('published'),`role-detail:${r.id}`)).join('')||empty('No custom roles yet','Create a draft role using the permission editor.')}</div>
  <div class="section-head"><h2>Role publication queue</h2><span class="pill">${drafts.filter(d=>d.status==='pending').length} pending</span></div>
@@ -295,7 +310,7 @@ async function openCreateSession(prefill){
  ${field('Session title','title','text','Attendance session','required')}${field('Duration in minutes','duration_min','number','60','required min="5" max="480"')}
  <button class="btn primary" type="submit">Create and open</button></form>`);
 }
-async function openCreateRole(){const data=state.rolesData;openModal(`<h2>Draft a custom role</h2><p class="muted small">The founding Super Admin/workspace creator may publish their own role; all actions are audited. Protected permissions remain restricted.</p>
+async function openCreateRole(){const data=state.rolesData;openModal(`<h2>Draft a custom role</h2><p class="muted small">A platform Super Admin may publish their own role; all actions are audited. Protected permissions remain restricted.</p>
  <form data-form="new-role">${field('Role name','name','text','','required')}
  <div class="field"><label>Permissions</label><div class="checkbox-list">${data.permissions.map(p=>`<label><input type="checkbox" name="permission" value="${esc(p)}"> ${esc(p)}</label>`).join('')}</div></div>
  <button type="submit" class="btn primary">Submit draft</button></form>`)}

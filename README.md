@@ -70,3 +70,9 @@ Open <http://127.0.0.1:8000>. Test local accounts are synthetic only (see `tests
 ## License
 
 See `LICENSE` for the original project's terms.
+
+## Platform Super Admin approvals (staged)
+
+An authenticated platform Super Admin can use the **Approvals** page to review pending role drafts, existing attendance appeals, and provisional or flagged selfie submissions **in a workspace where they are an active member**. The Super Admin can publish their own role drafts, assign a custom role to themselves, and review an attendance appeal even when they made the prior decision. Each override is explicitly identified in the audit log. Ordinary administrators retain existing separation-of-duties restrictions.
+
+This applies only to **internal application approvals**. It does not verify an institution, authorise access to other workspaces, replace consent for student photos, or permit bulk acceptance of flagged selfies. Teacher-only check-in and selfie collection remain disabled on the live deployment pending a separate approved release and privacy review. See `docs/SUPERADMIN_APPROVALS.md`.
