@@ -9,3 +9,6 @@ h1{font-family:Georgia,"Times New Roman",serif;font-size:clamp(34px,7vw,55px);fo
 @media (max-width:500px){.page{padding:16px 10px 22px}.sheet{padding:22px 18px;border-radius:16px}.brand{margin:4px 6px 22px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .steps{display:flex;gap:7px;margin:0 0 26px}.steps span{font-size:10px;font-weight:650;flex:1;text-align:center;color:#668077;border-bottom:2px solid #e5e8e3;padding:9px 2px}.steps span.current{color:#194a3a;border-color:#194a3a}input[type=text],input[type=email]{width:100%;padding:14px;border:1px solid #bfc9c8;background:#fff;border-radius:10px;font:inherit;font-size:16px}form[hidden]{display:none!important}
+
+/* Explicitly hide check-in steps when the QR is preview-only. */
+#checkin-steps[hidden]{display:none}
