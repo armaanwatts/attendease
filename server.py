@@ -1672,7 +1672,9 @@ def projector_status(sid:str,req:Request):
         return {'title':s['title'],'starts_at':s['starts_at'],'ends_at':s['ends_at'],
                 'total':total,'checked_in':groups.get('provisional',0)+groups.get('confirmed',0),
                 'flagged':groups.get('flagged',0),'closed':datetime.now(timezone.utc)>parse_time(s['ends_at']),
-                'enabled':SELFIE_CHECKIN_ENABLED and EMAIL_ENABLED}
+                'enabled':SELFIE_CHECKIN_ENABLED and EMAIL_ENABLED,
+                'email_configured':EMAIL_ENABLED,
+                'student_checkin_enabled':SELFIE_CHECKIN_ENABLED}
 
 
 @app.get('/projector/{sid}')
