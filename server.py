@@ -5,6 +5,12 @@ Local-first demonstration, not a certified academic records system. See docs/SEC
 from __future__ import annotations
 
 import csv
+import asyncio
+import base64
+import binascii
+import html
+import urllib.request
+import urllib.error
 import hashlib
 import hmac
 import io
@@ -20,6 +26,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import qrcode
 from fastapi import FastAPI, HTTPException, Request
@@ -46,10 +55,19 @@ DEMO_SEED = os.environ.get('ATTENDEASE_DEMO_SEED', '0') == '1'
 SECURE_COOKIE = os.environ.get('ATTENDEASE_SECURE_COOKIE', '0') == '1'
 PUBLIC_DEMO = os.environ.get('ATTENDEASE_PUBLIC_DEMO', '0') == '1'
 SIGNUPS_ENABLED = os.environ.get('ATTENDEASE_SIGNUPS_ENABLED', '0') == '1'
+SELFIE_RETENTION_HOURS = min(72, max(1, int(os.environ.get('ATTENDEASE_SELFIE_RETENTION_HOURS', '48'))))
+SELFIE_CHECKIN_ENABLED = os.environ.get('ATTENDEASE_SELFIE_CHECKIN_ENABLED', '0') == '1'
+
+QR_ROTATION_SECONDS = 30
+PUBLIC_LIMITS: dict[str, list[float]] = {}
 BOOTSTRAP_EMAIL = os.environ.get('ATTENDEASE_BOOTSTRAP_EMAIL', '').strip().lower()
 BOOTSTRAP_CODE_HASH = os.environ.get('ATTENDEASE_BOOTSTRAP_CODE_SHA256', '').lower()
 BOOTSTRAP_FAILURES = []
 BOOTSTRAP_EXPIRY = time.time() + 2 * 3600
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip()
+EMAIL_FROM = os.environ.get('ATTENDEASE_FROM_EMAIL', '').strip()
+EMAIL_ENABLED = bool(RESEND_API_KEY and EMAIL_FROM and '@' in EMAIL_FROM)
+EMAIL_FAILURES: dict[str, list[float]] = {}
 PRODUCTION = os.environ.get('ATTENDEASE_PRODUCTION', '0') == '1'
 if PRODUCTION:
     if DEMO_SEED or PUBLIC_DEMO:
@@ -97,6 +115,87 @@ def clean_string(value: Any, field: str, size=120) -> str:
     if not isinstance(value, str) or not (1 <= len(value.strip()) <= size):
         error(f'{field} must be 1–{size} characters')
     return value.strip()
+
+
+def email_digest(purpose: str, recipient: str, code: str) -> str:
+    return hmac.new(APP_SECRET, f'{purpose}:{recipient}:{code}'.encode(), hashlib.sha256).hexdigest()
+
+
+def email_throttle(ip: str, purpose: str) -> None:
+    """Bound per-client issuance in addition to the persistent recipient limit."""
+    key = f'{purpose}:{ip}'
+    recent = [x for x in EMAIL_FAILURES.get(key, []) if time.time() - x < 3600]
+    if len(recent) >= 15:
+        error('Please try again later', 429)
+    recent.append(time.time())
+    EMAIL_FAILURES[key] = recent
+
+
+def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
+    """Resend HTTPS API; never log credentials or one-time codes."""
+    if not EMAIL_ENABLED:
+        error('Email delivery is not configured', 503)
+    payload = json.dumps({
+        'from': EMAIL_FROM,
+        'to': [recipient],
+        'subject': subject,
+        'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
+                '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\n', '<br>') + '</p>'
+                '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
+    }).encode()
+    request = urllib.request.Request(
+        'https://api.resend.com/emails', data=payload,
+        headers={'Authorization': 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if response.status not in (200, 201, 202):
+                raise RuntimeError('Email service returned an unexpected status')
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        # Avoid including exception body/headers in logs: provider errors may contain metadata.
+        raise RuntimeError('Unable to send email through the configured provider') from None
+
+
+async def issue_email_code(recipient: str, purpose: str, ip: str) -> None:
+    if not EMAIL_ENABLED:
+        error('Email delivery is not configured', 503)
+    email_throttle(ip, purpose)
+    issued = now()
+    floor = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='seconds')
+    with db() as c:
+        prior = one(c, 'SELECT COUNT(*) n FROM email_challenges WHERE recipient=? AND purpose=? AND created_at>?',
+                    (recipient, purpose, floor))
+        if prior and prior['n'] >= 3:
+            error('Too many codes requested. Try again later.', 429)
+        code = f'{secrets.randbelow(1000000):06d}'
+        challenge_id = uid()
+        c.execute('INSERT INTO email_challenges (id,purpose,recipient,code_hash,expires_at,attempts,used_at,created_at) '
+                  'VALUES (?,?,?,?,?,0,NULL,?)',
+                  (challenge_id, purpose, recipient, email_digest(purpose, recipient, code),
+                   (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec='seconds'), issued))
+    subject = 'AttendEase verification code' if purpose == 'owner_activation' else 'Reset your AttendEase password'
+    message = f'Your one-time code is {code}. It expires in 10 minutes. Never share it with anyone.'
+    try:
+        await asyncio.to_thread(deliver_email_sync, recipient, subject, message)
+    except Exception:
+        with db() as c:
+            c.execute('DELETE FROM email_challenges WHERE id=?', (challenge_id,))
+        error('Could not send the email. Check the sender configuration.', 503)
+
+
+def consume_email_code(c, recipient: str, purpose: str, code: str) -> bool:
+    if not isinstance(code, str) or not re.fullmatch(r'\d{6}', code):
+        return False
+    rec = one(c, 'SELECT * FROM email_challenges WHERE recipient=? AND purpose=? ORDER BY created_at DESC LIMIT 1',
+              (recipient, purpose))
+    if not rec or rec['used_at'] or rec['attempts'] >= 5 or parse_time(rec['expires_at']) <= datetime.now(timezone.utc):
+        return False
+    c.execute('UPDATE email_challenges SET attempts=attempts+1 WHERE id=?', (rec['id'],))
+    if not hmac.compare_digest(email_digest(purpose, recipient, code), rec['code_hash']):
+        return False
+    c.execute('UPDATE email_challenges SET used_at=? WHERE id=?', (now(), rec['id']))
+    return True
 
 
 def password_hash(password: str) -> str:
@@ -192,6 +291,14 @@ def init_db():
                 user_id TEXT PRIMARY KEY REFERENCES users(id), role TEXT NOT NULL CHECK(role='superadmin'),
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS email_challenges (
+                id TEXT PRIMARY KEY, purpose TEXT NOT NULL, recipient TEXT NOT NULL,
+                code_hash TEXT NOT NULL, expires_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_email_challenges_recipient
+                ON email_challenges(recipient,purpose,created_at);
             CREATE TABLE IF NOT EXISTS login_sessions (
                 token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
                 expires_at TEXT NOT NULL
@@ -233,6 +340,20 @@ def init_db():
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES class_sessions(id),
                 nonce TEXT NOT NULL, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS checkin_tickets (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES class_sessions(id),
+                expires_at TEXT NOT NULL, used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS selfie_checkins (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES class_sessions(id),
+                learner_id TEXT NOT NULL REFERENCES learners(id),
+                status TEXT NOT NULL CHECK(status IN ('provisional','flagged','confirmed','rejected')),
+                photo_cipher TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                reviewed_by TEXT, reviewed_at TEXT, review_note TEXT,
+                UNIQUE(session_id,learner_id)
+            );
+            CREATE INDEX IF NOT EXISTS ix_selfie_checkins_session ON selfie_checkins(session_id,status);
+            CREATE INDEX IF NOT EXISTS ix_selfie_checkins_expiry ON selfie_checkins(expires_at);
             CREATE TABLE IF NOT EXISTS attendance (
                 session_id TEXT NOT NULL REFERENCES class_sessions(id),
                 learner_id TEXT NOT NULL REFERENCES learners(id),
@@ -345,31 +466,24 @@ def seed(c):
 init_db()
 
 def activate_authorized_single_university_pilot():
-    """One-time owner pilot activation; not external institutional verification."""
+    """One-time scoped owner pilot activation; not institutional verification."""
     wid = os.environ.get('ATTENDEASE_PILOT_WORKSPACE_ID', '').strip()
     if not wid:
         return
     with db() as c:
-        w = one(c, """SELECT w.id,w.status,w.kind,w.name,w.owner_id,u.email
-                      FROM workspaces w JOIN users u ON u.id=w.owner_id
-                      WHERE w.id=?""", (wid,))
-        if not w or w['status'] != 'demo':
+        w=one(c,"""SELECT w.id,w.status,w.kind,w.name,w.owner_id,u.email
+                  FROM workspaces w JOIN users u ON u.id=w.owner_id WHERE w.id=?""",(wid,))
+        if not w or w['status']!='demo':
             return
-        owner = one(c, """SELECT user_id FROM platform_admins
-                          WHERE user_id=? AND role='superadmin'""", (w['owner_id'],))
-        if not (w['kind'] == 'university'
-                and w['name'] == 'University of York Mumbai HCI Classes'
-                and w['email'].lower() == BOOTSTRAP_EMAIL
-                and owner):
-            raise RuntimeError('Pilot activation rejected: expected workspace owner/superadmin identity does not match')
+        authorised=one(c,"SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'",(w['owner_id'],))
+        if not (w['kind']=='university' and w['name']=='University of York Mumbai HCI Classes'
+                and w['email'].lower()==BOOTSTRAP_EMAIL and authorised):
+            raise RuntimeError('Pilot activation rejected: owner and workspace identity must match')
         c.execute('BEGIN IMMEDIATE')
         try:
-            current = one(c, 'SELECT status FROM workspaces WHERE id=?', (wid,))
-            if current and current['status'] == 'demo':
-                c.execute("UPDATE workspaces SET status='pilot' WHERE id=? AND status='demo'", (wid,))
-                audit(c, wid, w['owner_id'], 'workspace.pilot_activated',
-                      {'mode':'scoped_founder_pilot','institution_independently_verified':False,
-                       'note':'University authorisation and production security review still required'})
+            c.execute("UPDATE workspaces SET status='pilot' WHERE id=? AND status='demo'",(wid,))
+            audit(c,wid,w['owner_id'],'workspace.pilot_activated',
+                  {'mode':'scoped_founder_pilot','institution_independently_verified':False})
             c.execute('COMMIT')
         except Exception:
             c.execute('ROLLBACK')
@@ -432,11 +546,18 @@ def require_user(req, c):
     user = current_user(req,c)
     if not user:
         error('Please sign in',401)
+    if not one(c,"SELECT 1 FROM memberships WHERE user_id=? AND active=1 AND base_role IN ('owner','admin','teacher') LIMIT 1",(user['id'],)):
+        error('Student accounts are retired. Scan the classroom QR instead.',403)
     return user
 
 
 def membership(c, uid_, wid):
     return one(c, 'SELECT * FROM memberships WHERE workspace_id=? AND user_id=? AND active=1',(wid,uid_))
+
+
+def is_platform_superadmin(c, user_id):
+    # Platform authority never creates silent access to a different workspace.
+    return bool(one(c, "SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'", (user_id,)))
 
 BASE_PERMISSIONS = {
     'owner': {'*'},
@@ -455,6 +576,9 @@ def has_permission(c, user_id, wid, perm, class_id=None):
     member = membership(c,user_id,wid)
     if not member:
         return False
+    # Super Admin can authorise internal actions in workspaces where they are a member.
+    if is_platform_superadmin(c, user_id):
+        return True
     base = member['base_role']
     if '*' in BASE_PERMISSIONS[base]:
         return True
@@ -506,7 +630,7 @@ def check_workspace_writable(c,wid):
     if not ws:
         error('Workspace not found',404)
     if ws['status']=='demo':
-        error('This provisional institution is demo-only; pilot activation or institution verification is required',403)
+        error('This provisional institution is demo-only; activate an authorised pilot or verify the institution',403)
     if ws['status'] not in ('personal','verified','pilot'):
         error('Workspace is not active',403)
     return ws
@@ -537,13 +661,32 @@ def verify_claim_token(c,token):
 
 @app.get('/api/health')
 def health():
-    return {'ok':True,'service':'AttendEase 2.0','public_demo':PUBLIC_DEMO,'signups_enabled':SIGNUPS_ENABLED,'utc':now()}
+    return {'ok':True,'service':'AttendEase 2.0','public_demo':PUBLIC_DEMO,'signups_enabled':SIGNUPS_ENABLED,'selfie_checkin_enabled':SELFIE_CHECKIN_ENABLED,'utc':now()}
 
 
 @app.get('/api/setup/status')
 def setup_status():
     with db() as c:
-        return {'required': not bool(one(c, 'SELECT id FROM users LIMIT 1'))}
+        return {'required': not bool(one(c, 'SELECT id FROM users LIMIT 1')), 'email_enabled': EMAIL_ENABLED}
+
+
+@app.post('/api/setup/email-code')
+async def initial_owner_email_code(req: Request):
+    if not BOOTSTRAP_EMAIL or not BOOTSTRAP_CODE_HASH or DEMO_SEED or PUBLIC_DEMO:
+        error('Owner setup is unavailable', 403)
+    d = await body(req)
+    email = str(d.get('email', '')).strip().lower()
+    setup_code = str(d.get('code', '')).strip()
+    # Require the out-of-band provisioning secret before sending to avoid a public email-bombing endpoint.
+    if email != BOOTSTRAP_EMAIL or not hmac.compare_digest(
+        hashlib.sha256(setup_code.encode()).hexdigest(), BOOTSTRAP_CODE_HASH
+    ) or time.time() > BOOTSTRAP_EXPIRY:
+        error('Invalid activation credentials', 401)
+    with db() as c:
+        if one(c, 'SELECT id FROM users LIMIT 1'):
+            error('Owner setup already completed', 409)
+    await issue_email_code(email, 'owner_activation', req.client.host if req.client else 'unknown')
+    return {'ok': True, 'message': 'If the email configuration is valid, a verification code was sent.'}
 
 
 @app.post('/api/setup/activate')
@@ -560,6 +703,7 @@ async def activate_first_owner(req: Request):
     supplied_email = str(data.get('email', '')).strip().lower()
     supplied_code = str(data.get('code', '')).strip()
     password = data.get('password', '')
+    email_code = str(data.get('email_code', '')).strip()
     if supplied_email != BOOTSTRAP_EMAIL or len(supplied_code) != 10 or not supplied_code.isdigit() or not hmac.compare_digest(
         hashlib.sha256(supplied_code.encode()).hexdigest(), BOOTSTRAP_CODE_HASH
     ):
@@ -574,6 +718,9 @@ async def activate_first_owner(req: Request):
         try:
             if one(c, 'SELECT id FROM users LIMIT 1'):
                 error('Initial owner is already configured', 409)
+            if EMAIL_ENABLED and not consume_email_code(c, supplied_email, 'owner_activation', email_code):
+                c.execute('COMMIT')  # persist the failed attempt counter
+                error('Invalid or expired email verification code', 401)
             user_id, workspace_id = uid(), uid()
             c.execute('INSERT INTO users VALUES (?,?,?,?,?)',
                       (user_id, 'Armaan Watts', supplied_email, password_hash(password), now()))
@@ -587,7 +734,8 @@ async def activate_first_owner(req: Request):
                   {'owner_email': supplied_email})
             c.execute('COMMIT')
         except Exception:
-            c.execute('ROLLBACK')
+            try: c.execute('ROLLBACK')
+            except Exception: pass
             raise
     return {'ok': True, 'message': 'Initial owner created. Sign in using your new password.'}
 
@@ -607,6 +755,8 @@ async def login(req:Request):
         if not user or not check_password(password,user['pw_hash']):
             FAILED_LOGINS[key].append(time.time())
             error('Invalid email or password',401)
+        if not one(c,"SELECT 1 FROM memberships WHERE user_id=? AND active=1 AND base_role IN ('owner','admin','teacher') LIMIT 1",(user['id'],)):
+            error("Student sign-in is disabled; scan the teacher's classroom QR instead",403)
         FAILED_LOGINS.pop(key,None)
         token=secrets.token_urlsafe(40)
         c.execute('INSERT INTO login_sessions VALUES (?,?,?)',
@@ -614,6 +764,48 @@ async def login(req:Request):
     response=JSONResponse({'ok':True})
     response.set_cookie('ae_session',token,httponly=True,secure=SECURE_COOKIE,samesite='lax',max_age=12*3600,path='/')
     return response
+
+
+@app.post('/api/auth/password-reset/request')
+async def request_password_reset(req: Request):
+    if not EMAIL_ENABLED:
+        error('Email password recovery is not configured', 503)
+    d = await body(req)
+    recipient = str(d.get('email', '')).strip().lower()
+    if len(recipient) > 254 or '@' not in recipient:
+        error('Enter a valid email address')
+    with db() as c:
+        exists = bool(one(c, 'SELECT id FROM users WHERE email=?', (recipient,)))
+    if exists:
+        await issue_email_code(recipient, 'password_reset', req.client.host if req.client else 'unknown')
+    return {'ok': True, 'message': 'If an account exists, a password reset code will be emailed.'}
+
+
+@app.post('/api/auth/password-reset/confirm')
+async def confirm_password_reset(req: Request):
+    if not EMAIL_ENABLED:
+        error('Email password recovery is not configured', 503)
+    d = await body(req)
+    recipient = str(d.get('email', '')).strip().lower()
+    code = str(d.get('code', '')).strip()
+    password = d.get('password', '')
+    if not isinstance(password, str) or not 14 <= len(password) <= 256:
+        error('Choose a password of 14–256 characters')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            user = one(c, 'SELECT id FROM users WHERE email=?', (recipient,))
+            if not user or not consume_email_code(c, recipient, 'password_reset', code):
+                c.execute('COMMIT')  # persist failed attempt counter
+                error('Invalid or expired recovery code', 401)
+            c.execute('UPDATE users SET pw_hash=? WHERE id=?', (password_hash(password), user['id']))
+            c.execute('DELETE FROM login_sessions WHERE user_id=?', (user['id'],))
+            c.execute('COMMIT')
+        except Exception:
+            try: c.execute('ROLLBACK')
+            except Exception: pass
+            raise
+    return {'ok': True, 'message': 'Password changed. Please sign in again.'}
 
 
 @app.post('/api/auth/logout')
@@ -773,6 +965,8 @@ async def add_learner(wid:str,req:Request):
     name=clean_string(d.get('name',''),'Learner name')
     code=clean_string(d.get('student_code',''),'Student code',50)
     linked=(d.get('linked_email') or '').strip().lower()
+    if linked:
+        error('Student accounts are no longer used. Add a roster-only student without a login.',400)
     class_id=d.get('class_id')
     with db() as c:
         user=require_workspace(req,c,wid,'roster.manage')
@@ -1040,6 +1234,7 @@ async def batch_checkins(req:Request):
 
 @app.get('/api/workspaces/{wid}/my-attendance')
 def my_attendance(wid:str,req:Request):
+    error('Student account check-in is retired. Use the teacher QR and selfie check-in page.',410)
     with db() as c:
         user=require_workspace(req,c,wid)
         learner=one(c,'SELECT * FROM learners WHERE workspace_id=? AND linked_user_id=?',(wid,user['id']))
@@ -1064,6 +1259,7 @@ def my_attendance(wid:str,req:Request):
 
 @app.post('/api/appeals')
 async def create_appeal(req:Request):
+    error('Student account check-in is retired. Use the teacher QR and selfie check-in page.',410)
     d=await body(req)
     sid=d.get('session_id');reason=clean_string(d.get('reason',''),'Reason',1000)
     with db() as c:
@@ -1108,7 +1304,10 @@ async def review_appeal(aid:str,req:Request):
         s=one(c,'SELECT * FROM class_sessions WHERE id=?',(a['session_id'],))
         user=require_workspace(req,c,a['workspace_id'],'appeals.review',s['class_id'])
         rec=one(c,'SELECT * FROM attendance WHERE session_id=? AND learner_id=?',(a['session_id'],a['learner_id']))
-        if rec and rec['decided_by']==user['id'] and one(c,'SELECT kind FROM workspaces WHERE id=?',(a['workspace_id'],))['kind']!='educator':
+        is_self_review = bool(rec and rec['decided_by']==user['id'] and
+                              one(c,'SELECT kind FROM workspaces WHERE id=?',(a['workspace_id'],))['kind']!='educator')
+        superadmin_override = is_self_review and is_platform_superadmin(c,user['id'])
+        if is_self_review and not superadmin_override:
             error('Appeal must be reviewed by a different authorised person',403)
         if decision=='approved':
             target=d.get('new_status')
@@ -1122,7 +1321,8 @@ async def review_appeal(aid:str,req:Request):
                      'learner_id':a['learner_id'],'previous':rec['status'] if rec else 'unconfirmed',
                      'new':target,'appeal':aid,'reason':reason})
         c.execute('UPDATE appeals SET status=?,decision=?,decided_by=? WHERE id=?',(decision,reason,user['id'],aid))
-        audit(c,a['workspace_id'],user['id'],'appeal.reviewed',{'appeal_id':aid,'decision':decision,'reason':reason})
+        audit(c,a['workspace_id'],user['id'],'appeal.reviewed',{'appeal_id':aid,'decision':decision,'reason':reason,
+                                                              'superadmin_override':superadmin_override})
         return {'ok':True}
 
 
@@ -1152,6 +1352,32 @@ def report_csv(wid:str,req:Request):
         return Response(content=out.getvalue(),media_type='text/csv; charset=utf-8',
                         headers={'Content-Disposition':'attachment; filename="attendease-attendance.csv"',
                                  'Cache-Control':'no-store'})
+
+
+@app.get('/api/workspaces/{wid}/admin/approvals')
+def superadmin_approval_queue(wid: str, req: Request):
+    """Internal approval queue, scoped to the member workspace; no photos or consent bypass."""
+    with db() as c:
+        user = require_workspace(req,c,wid)
+        if not is_platform_superadmin(c,user['id']):
+            error('Platform Super Admin role required',403)
+        drafts = rows(c, """SELECT d.id,d.name,d.created_by,d.created_at,u.name author
+                           FROM role_drafts d JOIN users u ON u.id=d.created_by
+                           WHERE d.workspace_id=? AND d.status='pending' ORDER BY d.created_at""", (wid,))
+        appeals = rows(c, """SELECT a.id,a.session_id,a.learner_id,a.reason,a.created_at,
+                            l.name learner_name,s.title session_title
+                            FROM appeals a JOIN class_sessions s ON s.id=a.session_id
+                            JOIN learners l ON l.id=a.learner_id
+                            WHERE a.workspace_id=? AND a.status='open'
+                            ORDER BY a.created_at""", (wid,))
+        selfie_queue = rows(c, """SELECT sc.id,sc.session_id,sc.status,sc.created_at,
+                                  l.name learner_name,l.student_code,s.title session_title
+                                  FROM selfie_checkins sc JOIN class_sessions s ON s.id=sc.session_id
+                                  JOIN learners l ON l.id=sc.learner_id
+                                  WHERE s.workspace_id=? AND sc.status IN ('provisional','flagged')
+                                  ORDER BY sc.created_at""", (wid,))
+        return {'role_drafts':drafts,'appeals':appeals,'selfie_checkins':selfie_queue,
+                'notice':'Approvals apply only to internal workspace workflows. Privacy consent and independent institution verification are never implied.'}
 
 
 @app.get('/api/workspaces/{wid}/roles')
@@ -1192,12 +1418,8 @@ def publish_role(did:str,req:Request):
         if not d or d['status']!='pending':error('Draft not pending',404)
         user=require_workspace(req,c,d['workspace_id'],'roles.publish')
         is_self_approval = user['id'] == d['created_by']
-        is_workspace_creator = bool(one(c, 'SELECT id FROM workspaces WHERE id=? AND owner_id=?',
-                                         (d['workspace_id'], user['id'])))
-        is_platform_superadmin = bool(one(c, "SELECT user_id FROM platform_admins WHERE user_id=? AND role='superadmin'",
-                                          (user['id'],)))
-        owner_superadmin_override = is_self_approval and is_workspace_creator and is_platform_superadmin
-        if is_self_approval and not owner_superadmin_override:
+        superadmin_override = is_self_approval and is_platform_superadmin(c, user['id'])
+        if is_self_approval and not superadmin_override:
             error('Draft author cannot approve their own change',403)
         if d['role_id']:
             current=one(c,'SELECT version FROM custom_roles WHERE id=?',(d['role_id'],))
@@ -1213,7 +1435,7 @@ def publish_role(did:str,req:Request):
         c.execute('UPDATE role_drafts SET status=?,reviewed_by=? WHERE id=?',('published',user['id'],did))
         audit(c,d['workspace_id'],user['id'],'role.published',{'role_id':rid,'version':v,'draft_id':did,
                                                                    'self_approved':is_self_approval,
-                                                                   'owner_superadmin_override':owner_superadmin_override})
+                                                                   'superadmin_override':superadmin_override})
         return {'role_id':rid,'version':v}
 
 
@@ -1229,13 +1451,15 @@ async def assign_role(wid:str,req:Request):
         cid=d.get('class_id') or ''
         if cid and not one(c,'SELECT id FROM classes WHERE id=? AND workspace_id=?',(cid,wid)):
             error('Class not found')
-        if target==user['id']:
+        superadmin_override = target == user['id'] and is_platform_superadmin(c,user['id'])
+        if target==user['id'] and not superadmin_override:
             error('Self-assignment of custom permissions is prohibited',403)
         for permission in json.loads(role['permissions']):
             if not has_permission(c,user['id'],wid,permission,cid or None):
                 error(f'Cannot delegate permission you do not hold: {permission}',403)
         c.execute('INSERT OR IGNORE INTO custom_role_assignments VALUES (?,?,?,?)',(wid,target,role['id'],cid))
-        audit(c,wid,user['id'],'role.assigned',{'role_id':role['id'],'user_id':target,'class_id':cid})
+        audit(c,wid,user['id'],'role.assigned',{'role_id':role['id'],'user_id':target,'class_id':cid,
+                                                'superadmin_override':superadmin_override})
         return {'ok':True}
 
 
@@ -1268,6 +1492,321 @@ async def settings(wid:str,req:Request):
                   (grace,recon,tz,wid))
         audit(c,wid,user['id'],'workspace.settings.updated',{'grace_hours':grace,'reconciliation_hours':recon,'timezone':tz})
         return {'ok':True}
+
+
+
+# --- Teacher-only, camera-selfie check-in (v3) ---
+def require_selfie_feature():
+    if not SELFIE_CHECKIN_ENABLED:
+        error('Selfie check-in is disabled until your institution authorises its use.',503)
+
+
+def throttle_public(req: Request, action: str, max_count: int=50, window: int=60):
+    # In-memory fast-path; server-side ticket, roster and unique constraints are durable.
+    ip=req.client.host if req.client else 'unknown'
+    key=f'{action}:{ip}'
+    stamp=time.monotonic()
+    previous=[x for x in PUBLIC_LIMITS.get(key,[]) if stamp-x<window]
+    if len(previous)>=max_count:
+        error('Too many requests. Try again shortly.',429)
+    previous.append(stamp)
+    PUBLIC_LIMITS[key]=previous
+    if len(PUBLIC_LIMITS)>15000:
+        PUBLIC_LIMITS.clear()
+
+
+def qr_slot():
+    return int(time.time())//QR_ROTATION_SECONDS
+
+
+def rotating_qr_token(sid:str):
+    slot=qr_slot()
+    msg=f'AE3:{sid}:{slot}'
+    sig=hmac.new(APP_SECRET,('student-qr|'+msg).encode(),hashlib.sha256).hexdigest()
+    return f'{msg}:{sig}'
+
+
+def require_rotating_qr(c,token:str):
+    parts=token.split(':') if isinstance(token,str) else []
+    if len(parts)!=4 or parts[0]!='AE3' or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',parts[1]):
+        error('QR code is invalid or has expired. Scan the current classroom QR.',400)
+    try: slot=int(parts[2])
+    except (ValueError,TypeError): error('Invalid QR code',400)
+    if slot not in (qr_slot(),qr_slot()-1):
+        error('QR code expired. Scan the current code displayed by your teacher.',410)
+    msg=':'.join(parts[:3])
+    correct=hmac.new(APP_SECRET,('student-qr|'+msg).encode(),hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(correct,parts[3]):
+        error('QR code signature invalid',403)
+    sid=parts[1]
+    s=one(c,'SELECT * FROM class_sessions WHERE id=?',(sid,))
+    if not s or s['state'] not in ('open','scheduled'): error('Classroom check-in is not open',410)
+    now_utc=datetime.now(timezone.utc)
+    if now_utc<parse_time(s['starts_at']) or now_utc>parse_time(s['ends_at']):
+        error('Classroom check-in is outside the permitted time window',410)
+    check_workspace_writable(c,s['workspace_id'])
+    return s
+
+
+def require_ticket(c,token:str):
+    parts=token.split(':') if isinstance(token,str) else []
+    if len(parts)!=4 or parts[0]!='AE-T3' or not re.fullmatch(r'[a-f0-9]{32}',parts[1]):
+        error('Session expired. Scan the classroom QR again.',410)
+    try: epoch=int(parts[2])
+    except (ValueError,TypeError): error('Invalid check-in ticket',400)
+    signed=':'.join(parts[:3])
+    digest=hmac.new(APP_SECRET,('student-ticket|'+signed).encode(),hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(digest,parts[3]) or epoch<int(time.time()):
+        error('Session expired. Scan the classroom QR again.',410)
+    ticket=one(c,'SELECT * FROM checkin_tickets WHERE id=?',(parts[1],))
+    if not ticket or ticket['used_at'] or parse_time(ticket['expires_at'])<datetime.now(timezone.utc):
+        error('This check-in link has expired or was already used.',410)
+    return ticket
+
+
+def encrypt_selfie(photo:bytes,sid:str,checkin_id:str)->str:
+    key=hashlib.sha256(APP_SECRET+b'|AttendEase-selfie-AESGCM-v1').digest()
+    nonce=os.urandom(12)
+    ciphertext=AESGCM(key).encrypt(nonce,photo,(sid+':'+checkin_id).encode())
+    return base64.b64encode(nonce+ciphertext).decode('ascii')
+
+
+def decrypt_selfie(blob:str,sid:str,checkin_id:str)->bytes:
+    combined=base64.b64decode(blob,validate=True)
+    key=hashlib.sha256(APP_SECRET+b'|AttendEase-selfie-AESGCM-v1').digest()
+    return AESGCM(key).decrypt(combined[:12],combined[12:],(sid+':'+checkin_id).encode())
+
+
+def normalise_selfie(value)->bytes:
+    if not isinstance(value,str) or not value.startswith('data:image/jpeg;base64,') or len(value)>275000:
+        error('Take a new camera selfie. JPEG photos must be under 200 KB.',400)
+    try:
+        image_bytes=base64.b64decode(value.split(',',1)[1],validate=True)
+        if len(image_bytes)>200000: error('Selfie is too large',413)
+        image=Image.open(io.BytesIO(image_bytes))
+        if image.format != 'JPEG': error('Only camera JPEG photos are accepted',400)
+        if image.width<140 or image.height<140 or image.width*image.height>5_000_000:
+            error('Invalid selfie dimensions',400)
+        image.load()
+        image=ImageOps.exif_transpose(image).convert('RGB')
+        image.thumbnail((640,640))
+        output=io.BytesIO()
+        image.save(output,format='JPEG',quality=74,optimize=True)
+        data=output.getvalue()
+        if len(data)>180000: error('Selfie is too large',413)
+        return data
+    except (UnidentifiedImageError, OSError, ValueError, binascii.Error):
+        error('The camera image could not be decoded. Retake your selfie.',400)
+
+
+def erase_expired_photos(c):
+    c.execute("UPDATE selfie_checkins SET photo_cipher='' WHERE photo_cipher<>'' AND expires_at<?",(now(),))
+    c.execute('DELETE FROM checkin_tickets WHERE expires_at<?',(now(),))
+
+
+@app.get('/api/sessions/{sid}/student-qr.png')
+def student_qr_image(sid:str,req:Request):
+    require_selfie_feature()
+    with db() as c:
+        _,s=require_session(req,c,sid,'class.view')
+        if s['state'] not in ('open','scheduled') or not (parse_time(s['starts_at'])<=datetime.now(timezone.utc)<=parse_time(s['ends_at'])):
+            error('Open the session during the scheduled class to display a student QR',409)
+        check_workspace_writable(c,s['workspace_id'])
+        token=rotating_qr_token(sid)
+    link=f'{str(req.base_url).rstrip("/")}/checkin?t={quote(token)}'
+    qr=qrcode.QRCode(box_size=7,border=2,error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(link);qr.make(fit=True)
+    out=io.BytesIO()
+    qr.make_image(fill_color='#14293b',back_color='white').save(out,format='PNG')
+    return Response(out.getvalue(),media_type='image/png',headers={'Cache-Control':'no-store, private', 'Pragma':'no-cache'})
+
+
+@app.get('/api/public/checkin/start')
+def start_public_checkin(req:Request,t:str=''):
+    require_selfie_feature()
+    throttle_public(req,'start',600)
+    with db() as c:
+        s=require_rotating_qr(c,t)
+        ticket_id=uid()
+        expire=int(time.time())+180
+        until=datetime.fromtimestamp(expire,timezone.utc).isoformat(timespec='seconds')
+        erase_expired_photos(c)
+        c.execute('INSERT INTO checkin_tickets VALUES (?,?,?,NULL)',(ticket_id,s['id'],until))
+        text=f'AE-T3:{ticket_id}:{expire}'
+        tag=hmac.new(APP_SECRET,('student-ticket|'+text).encode(),hashlib.sha256).hexdigest()
+        return {'ticket':f'{text}:{tag}','session_title':s['title'],
+                'expires_in_seconds':180,'photo_required':True,
+                'notice':'Selfie is reviewed only by authorised staff and removed after the retention period. A selfie is not proof of physical presence. Ask your teacher for a manual alternative.'}
+
+
+@app.post('/api/public/checkin')
+async def submit_selfie_checkin(req:Request):
+    require_selfie_feature()
+    throttle_public(req,'submit',300)
+    if int(req.headers.get('content-length','0') or '0')>295000:
+        error('Upload too large',413)
+    d=await body(req)
+    if d.get('consent') is not True:
+        error('Please confirm the photo collection notice or request teacher-assisted attendance',400)
+    student_id=clean_string(d.get('student_id',''),'Registered student ID',50).strip().upper()
+    jpeg=normalise_selfie(d.get('image',''))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            ticket=require_ticket(c,d.get('ticket',''))
+            sess=one(c,'SELECT * FROM class_sessions WHERE id=?',(ticket['session_id'],))
+            if not sess or sess['state'] not in ('open','scheduled') or datetime.now(timezone.utc)>parse_time(sess['ends_at']):
+                error('The classroom session has ended',410)
+            check_workspace_writable(c,sess['workspace_id'])
+            # Case-insensitive roster matching without leaking student names to the public.
+            matched=rows(c,"""SELECT l.id FROM learners l JOIN enrolments e ON e.learner_id=l.id
+                           WHERE e.class_id=? AND UPPER(l.student_code)=?""",(sess['class_id'],student_id))
+            if len(matched)!=1:
+                error('Student ID not found on this class roster. Ask your teacher to assist.',403)
+            learner_id=matched[0]['id']
+            old=one(c,'SELECT status,finalised,source FROM attendance WHERE session_id=? AND learner_id=?',
+                    (sess['id'],learner_id))
+            existing=one(c,'SELECT id FROM selfie_checkins WHERE session_id=? AND learner_id=?',(sess['id'],learner_id))
+            if existing: error('A selfie check-in was already submitted for this session. Ask your teacher to review it.',409)
+            if old and old['finalised']: error('Attendance has already been finalised for this student. Contact your teacher.',409)
+            flagged=bool(old and old['status']!='unconfirmed')
+            submission_id=uid()
+            created=now()
+            expires=(datetime.now(timezone.utc)+timedelta(hours=SELFIE_RETENTION_HOURS)).isoformat(timespec='seconds')
+            status='flagged' if flagged else 'provisional'
+            c.execute("""INSERT INTO selfie_checkins
+                         (id,session_id,learner_id,status,photo_cipher,created_at,expires_at,reviewed_by,reviewed_at,review_note)
+                         VALUES (?,?,?,?,?,?,?,NULL,NULL,NULL)""",
+                      (submission_id,sess['id'],learner_id,status,encrypt_selfie(jpeg,sess['id'],submission_id),created,expires))
+            if not old:
+                c.execute('INSERT INTO attendance VALUES (?,?,?,?,?,?,?)',
+                          (sess['id'],learner_id,'unconfirmed','selfie_'+status,0,None,created))
+            consumed=c.execute('UPDATE checkin_tickets SET used_at=? WHERE id=? AND used_at IS NULL RETURNING id',
+                               (created,ticket['id'])).fetchone()
+            if not consumed: error('This check-in link was already used',410)
+            audit(c,sess['workspace_id'],None,'checkin.selfie_submitted',
+                  {'session_id':sess['id'],'learner_id':learner_id,'checkin_id':submission_id,'status':status,'photo_retention_hours':SELFIE_RETENTION_HOURS})
+            erase_expired_photos(c)
+            c.execute('COMMIT')
+            return {'ok':True,'status':status,'message':'Submission received. Attendance is provisional until your teacher finalises it.'}
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+
+
+@app.get('/api/sessions/{sid}/selfie-checkins')
+def get_selfie_queue(sid:str,req:Request):
+    with db() as c:
+        user,s=require_session(req,c,sid,'attendance.manual')
+        erase_expired_photos(c)
+        items=rows(c,"""SELECT sc.id,sc.learner_id,l.name,l.student_code,sc.status,
+                        sc.created_at,sc.expires_at,sc.reviewed_at,sc.review_note,
+                        CASE WHEN sc.photo_cipher='' THEN 0 ELSE 1 END photo_available
+                        FROM selfie_checkins sc JOIN learners l ON l.id=sc.learner_id
+                        WHERE sc.session_id=? ORDER BY sc.created_at DESC""",(sid,))
+        return {'items':items,'provisional':sum(x['status']=='provisional' for x in items),
+                'flagged':sum(x['status']=='flagged' for x in items)}
+
+
+@app.get('/api/selfie-checkins/{checkin_id}/photo')
+def private_selfie_photo(checkin_id:str,req:Request):
+    with db() as c:
+        row=one(c,'SELECT * FROM selfie_checkins WHERE id=?',(checkin_id,))
+        if not row: error('Photo not found',404)
+        _,s=require_session(req,c,row['session_id'],'attendance.manual')
+        erase_expired_photos(c)
+        if row['expires_at']<now() or not row['photo_cipher']:
+            error('Photo was deleted under the retention policy',410)
+        raw=decrypt_selfie(row['photo_cipher'],row['session_id'],row['id'])
+        return Response(raw,media_type='image/jpeg',headers={'Cache-Control':'no-store, private','Content-Disposition':'inline; filename="classroom-selfie.jpg"'})
+
+
+@app.post('/api/selfie-checkins/{checkin_id}/review')
+async def review_selfie_checkin(checkin_id:str,req:Request):
+    d=await body(req)
+    decision=d.get('decision')
+    if decision not in ('confirm','flag','reject'): error('Invalid review decision',400)
+    note=clean_string(d.get('reason','Teacher review'),'Decision reason',400)
+    with db() as c:
+        row=one(c,'SELECT * FROM selfie_checkins WHERE id=?',(checkin_id,))
+        if not row: error('Submission not found',404)
+        user,s=require_session(req,c,row['session_id'],'attendance.manual')
+        check_workspace_writable(c,s['workspace_id'])
+        if row['status'] in ('confirmed','rejected'):
+            error('This submission was already reviewed',409)
+        old=one(c,'SELECT finalised FROM attendance WHERE session_id=? AND learner_id=?',
+                (s['id'],row['learner_id']))
+        if old and old['finalised']: error('Attendance already finalised; use the correction workflow',409)
+        next_status={'confirm':'confirmed','flag':'flagged','reject':'rejected'}[decision]
+        c.execute('UPDATE selfie_checkins SET status=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=?',
+                  (next_status,user['id'],now(),note,checkin_id))
+        if decision=='confirm':
+            c.execute("""UPDATE attendance SET status='present',source='teacher_selfie_review',
+                         decided_by=?,updated_at=? WHERE session_id=? AND learner_id=? AND finalised=0""",
+                      (user['id'],now(),s['id'],row['learner_id']))
+        elif decision=='reject':
+            c.execute("""UPDATE attendance SET status='unconfirmed',source='selfie_rejected',
+                         decided_by=?,updated_at=? WHERE session_id=? AND learner_id=? AND finalised=0""",
+                      (user['id'],now(),s['id'],row['learner_id']))
+        audit(c,s['workspace_id'],user['id'],'checkin.selfie_reviewed',
+              {'checkin_id':checkin_id,'decision':decision,'reason':note,
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
+        return {'ok':True,'status':next_status}
+
+
+@app.post('/api/sessions/{sid}/selfie-finalize')
+def finalize_provisional_selfies(sid:str,req:Request):
+    with db() as c:
+        user,s=require_session(req,c,sid,'attendance.reconcile')
+        check_workspace_writable(c,s['workspace_id'])
+        if parse_time(s['ends_at'])>datetime.now(timezone.utc):
+            error('You can finalise provisional selfies after the session has ended',409)
+        # Only unflagged, submitted records; never silently confirm flagged or rejected entries.
+        todo=rows(c,"""SELECT sc.id,sc.learner_id FROM selfie_checkins sc
+                       JOIN attendance a ON a.session_id=sc.session_id AND a.learner_id=sc.learner_id
+                       WHERE sc.session_id=? AND sc.status='provisional'
+                       AND a.status='unconfirmed' AND a.finalised=0""",(sid,))
+        if not todo: return {'ok':True,'confirmed':0}
+        for entry in todo:
+            c.execute("""UPDATE attendance SET status='present',source='selfie_batch_review',
+                         finalised=1,decided_by=?,updated_at=? WHERE session_id=? AND learner_id=? AND finalised=0""",
+                      (user['id'],now(),sid,entry['learner_id']))
+            c.execute('UPDATE selfie_checkins SET status=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=?',
+                      ('confirmed',user['id'],now(),'Teacher batch finalisation of valid provisional submissions',entry['id']))
+        audit(c,s['workspace_id'],user['id'],'checkin.selfie_batch_finalized',
+              {'session_id':sid,'count':len(todo),'basis':'valid_submission_not_presence_proof',
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
+        return {'ok':True,'confirmed':len(todo)}
+
+@app.get('/checkin')
+def student_checkin_page():
+    return FileResponse(WEB/'checkin.html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+
+
+@app.post('/api/attendance/{sid}/{learner_id}/amend')
+async def amend_finalized_attendance(sid:str,learner_id:str,req:Request):
+    d=await body(req)
+    status=d.get('status')
+    if status not in ('present','absent','late','excused'): error('Invalid attendance status',400)
+    reason=clean_string(d.get('reason',''),'Correction reason',400)
+    if len(reason)<8: error('A reason of at least eight characters is required',400)
+    with db() as c:
+        s=one(c,'SELECT * FROM class_sessions WHERE id=?',(sid,))
+        if not s: error('Session not found',404)
+        user=require_workspace(req,c,s['workspace_id'],'workspace.manage')
+        check_workspace_writable(c,s['workspace_id'])
+        if not one(c,'SELECT learner_id FROM enrolments WHERE class_id=? AND learner_id=?',(s['class_id'],learner_id)):
+            error('Student is not enrolled in this class',404)
+        existing=one(c,'SELECT * FROM attendance WHERE session_id=? AND learner_id=?',(sid,learner_id))
+        if not existing or not existing['finalised']: error('Only finalised records can be amended here',409)
+        c.execute("""UPDATE attendance SET status=?,source='admin_amendment',finalised=1,
+                     decided_by=?,updated_at=? WHERE session_id=? AND learner_id=?""",
+                  (status,user['id'],now(),sid,learner_id))
+        audit(c,s['workspace_id'],user['id'],'attendance.amended',
+              {'session_id':sid,'learner_id':learner_id,'previous':existing['status'],
+               'new':status,'reason':reason,'prior_source':existing['source'],
+               'superadmin_approval':is_platform_superadmin(c,user['id'])})
+        return {'ok':True,'status':status}
 
 
 @app.get('/manifest.json')
