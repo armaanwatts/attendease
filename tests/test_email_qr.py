@@ -44,12 +44,14 @@ def ticket(s,c):
     assert r.status_code==200,r.text
     return r.json()['ticket']
 
-def test_student_id_only_sends_to_roster_email_and_verification_before_selfie(site):
+def test_registered_email_only_sends_to_roster_address_and_verification_before_selfie(site):
     s,c,mail=site;t=ticket(s,c)
-    payload={'ticket':t,'student_id':'STU002','image':image(),'consent':True}
+    payload={'ticket':t,'image':image(),'consent':True}
     assert post(c,'/api/public/checkin',payload).status_code==403
-    # Caller-supplied recipient must be ignored.
-    r=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002','email':'attacker@other.example'})
+    # Unregistered emails receive no OTP; response must not reveal roster membership.
+    unknown=post(c,'/api/public/checkin/request-code',{'ticket':t,'email':'attacker@other.example'})
+    assert unknown.status_code==200 and len(mail)==0
+    r=post(c,'/api/public/checkin/request-code',{'ticket':t,'email':'  RIYA@COLLEGE.EXAMPLE '})
     assert r.status_code==200,r.text
     assert len(mail)==1 and mail[0][0]=='riya@college.example'
     code=re.search(r'\b\d{6}\b',mail[0][1]).group(0)
@@ -57,9 +59,8 @@ def test_student_id_only_sends_to_roster_email_and_verification_before_selfie(si
     assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':'000000' if code!='000000' else '111111'}).status_code==401
     ok=post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':code})
     assert ok.status_code==200,ok.text
-    wrong=post(c,'/api/public/checkin',{**payload,'student_id':'STU004'})
-    assert wrong.status_code==403
-    completed=post(c,'/api/public/checkin',payload)
+    # Submission identity comes from the ticket and verified email, not caller input.
+    completed=post(c,'/api/public/checkin',{**payload,'student_id':'STU004'})
     assert completed.status_code==200,completed.text
     assert completed.json()['status']=='provisional'
     assert post(c,'/api/public/checkin',payload).status_code in (403,409,410)
@@ -74,13 +75,13 @@ def test_student_id_only_sends_to_roster_email_and_verification_before_selfie(si
     assert c.get('/projector/lecture-live').status_code==200
 
 
-def test_unknown_unassigned_ids_never_get_codes_and_ticket_cannot_skip_otp(site):
+def test_unknown_unassigned_emails_never_get_codes_and_ticket_cannot_skip_otp(site):
     s,c,mail=site;t=ticket(s,c)
-    for name in ('UNKNOWN','STU003'):
-        r=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':name})
+    for name in ('unknown@college.example','not-on-roster@college.example'):
+        r=post(c,'/api/public/checkin/request-code',{'ticket':t,'email':name})
         assert r.status_code==200 and len(mail)==0
     assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':'123456'}).status_code==401
-    assert post(c,'/api/public/checkin',{'ticket':t,'student_id':'STU003','image':image(),'consent':True}).status_code==403
+    assert post(c,'/api/public/checkin',{'ticket':t,'image':image(),'consent':True}).status_code==403
 
 
 def test_teacher_can_create_class_and_assign_unique_emails(site):
@@ -125,12 +126,13 @@ def test_teacher_bulk_assigns_only_roster_students_and_emails(site):
     assert values['STU003']=='om@college.example'
     again=post(c,url,{'csv':'STU002,riya.updated@college.example\nSTU003,om@college.example'})
     assert again.status_code==200 and again.json()['unchanged']==2
-    # An unknown student fails the entire batch, preserving the previous recipient.
+    # The whole batch fails if any ID is not in the teacher's class.
     failed=post(c,url,{'csv':'STU002,another@college.example\nUNKNOWN,new@college.example'})
-    assert failed.status_code==400
+    assert failed.status_code==400,failed.text
     with s.db() as db:
         row=s.one(db,"SELECT email FROM learner_emails WHERE learner_id='learner-riya'")
         assert row['email']=='riya.updated@college.example'
+    # A recipient cannot belong to two distinct students in the workspace.
     collision=post(c,url,{'csv':'STU003,riya.updated@college.example'})
     assert collision.status_code==409
     assert post(c,url,{'csv':'STU002,foo@college.example\nSTU003,foo@college.example'}).status_code==400
@@ -143,7 +145,7 @@ def test_teacher_bulk_assigns_only_roster_students_and_emails(site):
 def test_otp_to_previous_recipient_revoked_when_teacher_changes_email(site):
     s,c,mail=site
     t=ticket(s,c)
-    r=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002'})
+    r=post(c,'/api/public/checkin/request-code',{'ticket':t,'email':'riya@college.example'})
     assert r.status_code==200 and mail[0][0]=='riya@college.example'
     old_code=re.search(r'\b\d{6}\b',mail[0][1]).group(0)
     assert post(c,'/api/auth/login',{'email':'teacher@attendease.local','password':'Demo123!'}).status_code==200
@@ -151,7 +153,8 @@ def test_otp_to_previous_recipient_revoked_when_teacher_changes_email(site):
     assert x.status_code==200,x.text
     assert post(c,'/api/auth/logout').status_code==200
     assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':old_code}).status_code==401
-    fresh=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002'})
+    # Requesting a new code still sends exclusively to the newly assigned address.
+    fresh=post(c,'/api/public/checkin/request-code',{'ticket':t,'email':'new.riya@college.example'})
     assert fresh.status_code==200 and mail[-1][0]=='new.riya@college.example'
     valid_code=re.search(r'\b\d{6}\b',mail[-1][1]).group(0)
     assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':valid_code}).status_code==200
@@ -174,3 +177,11 @@ def test_projector_shows_preview_qr_without_enabling_student_checkin(site, monke
     post(c,'/api/auth/logout')
     assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==401
     assert c.get('/api/public/checkin/start',params={'t':s.rotating_qr_token('lecture-live')}).status_code==503
+
+
+def test_registered_email_is_mandatory_for_otp(site):
+    s,c,mail=site
+    t=ticket(s,c)
+    assert post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002'}).status_code==400
+    assert post(c,'/api/public/checkin/request-code',{'ticket':t,'email':'not-an-email'}).status_code==400
+    assert mail == []

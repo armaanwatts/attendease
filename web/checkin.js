@@ -1,14 +1,14 @@
 'use strict';
 (() => {
  const $=id=>document.getElementById(id);
- let ticket=null,expiresAt=0,studentId='',image=null,stream=null,completed=false;
+ let ticket=null,expiresAt=0,registeredEmail='',image=null,stream=null,completed=false;
  const token=new URL(location.href).searchParams.get('t');
  history.replaceState(null,'','/checkin');
  const status=(message,bad=false)=>{const el=$('result');el.hidden=false;el.classList.toggle('error',bad);el.textContent=message;};
  const closeCamera=()=>{if(stream){for(const t of stream.getTracks())t.stop();stream=null}const v=$('camera');v.srcObject=null;v.hidden=true;};
  window.addEventListener('pagehide',closeCamera);
  document.addEventListener('visibilitychange',()=>{if(document.hidden)closeCamera();});
- const step=n=>{for(let i=1;i<=3;i++){$('step'+i).classList.toggle('current',i===n)}$('id-form').hidden=n!==1;$('otp-form').hidden=n!==2;$('selfie-form').hidden=n!==3;$('result').hidden=true;};
+ const step=n=>{for(let i=1;i<=3;i++){$('step'+i).classList.toggle('current',i===n)}$('email-form').hidden=n!==1;$('otp-form').hidden=n!==2;$('selfie-form').hidden=n!==3;$('result').hidden=true;};
  async function json(url,options={}){
   const response=await fetch(url,{cache:'no-store',credentials:'omit',...options});
   const data=await response.json().catch(()=>({detail:'Unexpected response'}));
@@ -25,10 +25,10 @@
    $('course').textContent=data.session_title;step(1);setInterval(tick,1000);tick();
   }catch(e){status(e.message,true);$('course').textContent='Unable to open this classroom QR';}
  }
- $('id-form').addEventListener('submit',async event=>{
-  event.preventDefault();studentId=$('student-id').value.trim().toUpperCase();
+ $('email-form').addEventListener('submit',async event=>{
+  event.preventDefault();registeredEmail=$('student-email').value.trim().toLowerCase();
   $('request-code').disabled=true;
-  try{const data=await post('/api/public/checkin/request-code',{ticket,student_id:studentId});step(2);status(data.message);}
+  try{const data=await post('/api/public/checkin/request-code',{ticket,email:registeredEmail});step(2);status(data.message);}
   catch(e){status(e.message,true)}finally{$('request-code').disabled=false}
  });
  $('otp-form').addEventListener('submit',async event=>{
@@ -59,7 +59,7 @@
   if(!image){status('Take your selfie first or ask the teacher for a manual alternative.',true);return}
   if(!$('consent').checked){status('Read and accept the photo notice or ask for manual attendance.',true);return}
   $('submit').disabled=true;
-  try{const r=await post('/api/public/checkin',{ticket,student_id:studentId,image,consent:true});
+  try{const r=await post('/api/public/checkin',{ticket,image,consent:true});
    completed=true;closeCamera();image=null;$('selfie-form').hidden=true;
    $('course').textContent='Attendance submitted';status(r.status==='flagged'?'Your submission needs teacher review.':'Your check-in was received. Your teacher will confirm attendance.');$('countdown').textContent='You may close this page.';
   }catch(e){status(e.message,true);$('submit').disabled=false}
