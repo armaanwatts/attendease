@@ -20,6 +20,13 @@
  async function begin(){
   if(!token){status('Please scan the QR shown by your teacher.',true);return;}
   try{const data=await json('/api/public/checkin/start?t='+encodeURIComponent(token));
+   if(data.preview_only){
+    $('course').textContent=data.session_title||'Classroom QR preview';
+    $('checkin-steps').hidden=true;
+    $('countdown').textContent='Preview mode — no code will be emailed and no selfie can be uploaded.';
+    status(data.message||'This QR is a preview. Ask your teacher for manual attendance.');
+    return;
+   }
    if(!data.otp_required)throw Error('Email verification is not enabled for this check-in.');
    ticket=data.ticket;expiresAt=Date.now()+data.expires_in_seconds*1000;
    $('course').textContent=data.session_title;step(1);setInterval(tick,1000);tick();
