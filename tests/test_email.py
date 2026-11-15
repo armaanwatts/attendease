@@ -76,3 +76,40 @@ def test_no_mail_without_provider(email_app,monkeypatch):
     assert post(c,'/api/setup/email-code',{'email':'owner@example.org','code':'1234567890'}).status_code==503
     assert post(c,'/api/auth/password-reset/request',{'email':'owner@example.org'}).status_code==503
     assert len(sent)==0
+
+
+def test_superadmin_resend_diagnostics(email_app, monkeypatch):
+    """Only the signed-in platform Super Admin can test to their own account."""
+    s, c, sent = email_app
+    result = post(c, '/api/setup/email-code', {'email': 'owner@example.org', 'code': '1234567890'})
+    assert result.status_code == 200, result.text
+    code = extract_code(sent[-1][2])
+    result = post(c, '/api/setup/activate', {
+        'email': 'owner@example.org', 'code': '1234567890',
+        'email_code': code, 'password': 'OwnerSecretPassword!2026'})
+    assert result.status_code == 200, result.text
+    result = post(c, '/api/auth/login', {'email': 'owner@example.org',
+                                          'password': 'OwnerSecretPassword!2026'})
+    assert result.status_code == 200, result.text
+    wid = c.get('/api/me').json()['workspaces'][0]['id']
+
+    test = post(c, f'/api/workspaces/{wid}/admin/test-email', {})
+    assert test.status_code == 200, test.text
+    assert test.json()['status'] == 'accepted_by_resend'
+    assert sent[-1][0] == 'owner@example.org'
+    assert 'test' in sent[-1][1].lower()
+    assert 'one-time code' not in sent[-1][2].lower()
+
+    def provider_rejects(recipient, subject, message):
+        raise s.ResendDeliveryError('provider_rejected', 403, 'validation_error')
+
+    monkeypatch.setattr(s, 'deliver_email_sync', provider_rejects)
+    failed = post(c, f'/api/workspaces/{wid}/admin/test-email', {})
+    assert failed.status_code == 502, failed.text
+    assert failed.json()['http_status'] == 403
+    assert failed.json()['provider_type'] == 'validation_error'
+    assert 'RESEND_API_KEY=' not in failed.text
+    assert 'owner@example.org' not in failed.text
+
+    anonymous = TestClient(s.app)
+    assert post(anonymous, f'/api/workspaces/{wid}/admin/test-email', {}).status_code == 401
