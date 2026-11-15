@@ -1,0 +1,9 @@
+# Email-first classroom QR check-in
+
+Teacher-facing session page: when the attendance window is active, show a rotating QR directly on the session page and allow a larger projector view. QR preview is available even while student check-ins are disabled, and must state clearly that it does not record attendance.
+
+Student-facing flow (once authorised and enabled): scan active classroom QR -> enter the exact email assigned by the teacher in the class roster -> receive six-digit OTP through Resend -> verify OTP -> capture a live front-camera selfie, acknowledge consent or request teacher assistance -> submit a provisional attendance record. The student does **not** enter a student ID, create an account, or open a student dashboard. The server determines the learner from the ticket-scoped verified recipient and class enrolment.
+
+Security: unregistered or out-of-class addresses never receive messages, and receive the same generic response as registered addresses. OTPs are ticket bound, hashed, expire, and rate limited. Resend credentials stay server-side. Email changes revoke outstanding OTPs. Students cannot change the learner identity using a forged student ID or arbitrary email. Duplicate submissions are prevented, teacher review is required for flags, and encrypted selfies are stored with limited retention. Email OTP proves mailbox access, not physical classroom presence.
+
+Activation: `ATTENDEASE_SELFIE_CHECKIN_ENABLED=0` deliberately remains off by default. Displaying a rotating QR while disabled is **preview only** and no student entry or photo upload is accepted. Obtain institutional authorisation, a verified sender and successful Resend delivery tests, device-camera tests, enforce photo deletion, and supply an accessible/manual alternative before enabling official collection.
