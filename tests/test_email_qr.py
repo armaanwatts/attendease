@@ -155,3 +155,22 @@ def test_otp_to_previous_recipient_revoked_when_teacher_changes_email(site):
     assert fresh.status_code==200 and mail[-1][0]=='new.riya@college.example'
     valid_code=re.search(r'\b\d{6}\b',mail[-1][1]).group(0)
     assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':valid_code}).status_code==200
+
+
+def test_projector_shows_preview_qr_without_enabling_student_checkin(site, monkeypatch):
+    s,c,_=site
+    monkeypatch.setattr(s, 'SELFIE_CHECKIN_ENABLED', False)
+    monkeypatch.setattr(s, 'EMAIL_ENABLED', False)
+    assert post(c,'/api/auth/login',{'email':'teacher@attendease.local','password':'Demo123!'}).status_code==200
+    status=c.get('/api/sessions/lecture-live/projector-status')
+    assert status.status_code==200,status.text
+    data=status.json()
+    assert data['qr_available'] is True and data['enabled'] is False
+    assert data['preview_only'] is True and data['closed'] is False
+    qr=c.get('/api/sessions/lecture-live/student-qr.png')
+    assert qr.status_code==200 and qr.headers['content-type']=='image/png'
+    assert qr.content[:8]==b'\x89PNG\r\n\x1a\n'
+    assert c.get('/projector/lecture-live').status_code==200
+    post(c,'/api/auth/logout')
+    assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==401
+    assert c.get('/api/public/checkin/start',params={'t':s.rotating_qr_token('lecture-live')}).status_code==503

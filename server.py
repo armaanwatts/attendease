@@ -1902,10 +1902,16 @@ def projector_status(sid:str,req:Request):
         total=one(c,'SELECT COUNT(*) n FROM enrolments WHERE class_id=?',(s['class_id'],))['n']
         summary=rows(c,'SELECT status,COUNT(*) n FROM selfie_checkins WHERE session_id=? GROUP BY status',(sid,))
         groups={r['status']:r['n'] for r in summary}
+        stamp=datetime.now(timezone.utc)
+        qr_available=(s['state'] in ('open','scheduled') and
+                      parse_time(s['starts_at'])<=stamp<=parse_time(s['ends_at']))
+        # Teachers may preview the rotating QR, but a preview never enables student data collection.
+        accepting_checkins=SELFIE_CHECKIN_ENABLED and EMAIL_ENABLED
         return {'title':s['title'],'starts_at':s['starts_at'],'ends_at':s['ends_at'],
                 'total':total,'checked_in':groups.get('provisional',0)+groups.get('confirmed',0),
-                'flagged':groups.get('flagged',0),'closed':datetime.now(timezone.utc)>parse_time(s['ends_at']),
-                'enabled':SELFIE_CHECKIN_ENABLED and EMAIL_ENABLED,
+                'flagged':groups.get('flagged',0),'closed':not qr_available,
+                'qr_available':qr_available,'preview_only':not accepting_checkins,
+                'enabled':accepting_checkins,
                 'email_configured':EMAIL_ENABLED,
                 'student_checkin_enabled':SELFIE_CHECKIN_ENABLED}
 
@@ -1919,7 +1925,7 @@ def projector_page(sid:str,req:Request):
 
 @app.get('/api/sessions/{sid}/student-qr.png')
 def student_qr_image(sid:str,req:Request):
-    require_selfie_feature()
+    # Display is independently available to authorised teachers; public check-in stays gated.
     with db() as c:
         _,s=require_session(req,c,sid,'class.view')
         if s['state'] not in ('open','scheduled') or not (parse_time(s['starts_at'])<=datetime.now(timezone.utc)<=parse_time(s['ends_at'])):
