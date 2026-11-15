@@ -176,7 +176,13 @@ def test_projector_shows_preview_qr_without_enabling_student_checkin(site, monke
     assert c.get('/projector/lecture-live').status_code==200
     post(c,'/api/auth/logout')
     assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==401
-    assert c.get('/api/public/checkin/start',params={'t':s.rotating_qr_token('lecture-live')}).status_code==503
+    preview=c.get('/api/public/checkin/start',params={'t':s.rotating_qr_token('lecture-live')})
+    assert preview.status_code==200,preview.text
+    assert preview.json()['preview_only'] is True
+    assert 'ticket' not in preview.json()
+    assert post(c,'/api/public/checkin/request-code',{'ticket':'fake','email':'riya@example.edu'}).status_code==503
+    with s.db() as db:
+        assert s.one(db,"SELECT COUNT(*) n FROM checkin_tickets")['n']==0
 
 
 def test_registered_email_is_mandatory_for_otp(site):
