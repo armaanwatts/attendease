@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f8f6f0">
+  <meta name="description" content="AttendEase classroom QR and selfie check-in. No student account required.">
+  <link rel="icon" href="/static/icon-192.png" type="image/png">
+  <link rel="stylesheet" href="/static/checkin.css">
+  <title>Classroom check-in · AttendEase</title>
+</head>
+<body>
+  <main class="page">
+    <header class="brand"><img src="/static/logo-mark.webp" alt="" width="45" height="45"><span>AttendEase <small>CLASSROOM CHECK-IN</small></span></header>
+    <section class="sheet" aria-labelledby="title">
+      <p class="eyebrow">STUDENT · NO ACCOUNT REQUIRED</p>
+      <h1 id="title">Check in to class.</h1>
+      <p id="course" class="lede" aria-live="polite">Validating the classroom QR…</p>
+      <form id="checkin-form" hidden>
+        <label class="label" for="student-id">Registered student ID</label>
+        <input id="student-id" name="student_id" type="text" minlength="1" maxlength="50" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="e.g. CS2026001" required>
+        <p class="help">Use the ID already listed on your teacher's class roster.</p>
+        <label class="label">Live camera selfie</label>
+        <div class="camera-frame">
+          <video id="camera" playsinline autoplay muted hidden></video>
+          <img id="preview" alt="Selfie captured for attendance" hidden>
+          <div id="camera-placeholder" class="camera-placeholder"><span aria-hidden="true">◎</span> Your selfie preview will appear here. Gallery uploads aren't supported.</div>
+        </div>
+        <div class="actions">
+          <button type="button" class="secondary" id="open-camera">Open front camera</button>
+          <button type="button" class="secondary" id="capture" hidden>Capture selfie</button>
+          <button type="button" class="secondary" id="retake" hidden>Retake</button>
+        </div>
+        <div class="consent"><label><input type="checkbox" id="consent" required> I understand my selfie will be used for this attendance submission, available only to authorised teachers, and deleted under the short retention policy. I can ask my teacher for a manual alternative.</label></div>
+        <button id="submit" type="submit" class="primary">Submit check-in</button>
+        <p class="timer" id="countdown" role="status"></p>
+      </form>
+      <div id="result" aria-live="polite" class="notice" hidden></div>
+      <div class="privacy"><strong>About your attendance</strong><p>A successful submission is provisional until the teacher confirms attendance. A selfie does not independently establish physical presence. Don't share your classroom QR or student ID. No student login or dashboard is required.</p></div>
+    </section>
+    <footer>AttendEase · Teacher-controlled attendance</footer>
+  </main>
+  <script defer src="/static/checkin.js"></script>
+</body>
+</html>

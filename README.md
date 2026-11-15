@@ -1,62 +1,78 @@
-# AttendEase 2.0 — Non-demo Release Candidate
+# AttendEase 2.0 — Teacher-only attendance with public QR + selfie check-in
 
-A working attendance-management PWA built using FastAPI, SQLite, signed QR challenges, offline claim storage, teacher reconciliations, role drafts, student appeals, reporting and responsive editorial-style dashboards.
+AttendEase is an institutional attendance application for **teachers and administrators**. Students do not need accounts, workspaces, passwords, or dashboards. They scan a classroom QR code, enter their registered student ID, capture a live browser-camera selfie, and submit a provisional check-in.
 
-## Release status
+**Status:** Implemented and locally tested; not approved for official university attendance or biometric/photo collection until the institution authorises it and security review is complete. The current production website is unchanged until this feature branch is deliberately deployed.
 
-**Release candidate, not a security-audited institutional production launch.** This repository contains working application code and a proposed paid Render Blueprint using persistent SQLite storage. Before processing real student/guardian data, complete security review, disaster-recovery testing, MFA, email/identity verification, institutional compliance, and an appropriate rollout process.
+## User journeys
 
-No sample/demo users are seeded in this configuration. Public account registration is disabled by default. The first account can be activated **once** with a one-time setup code; this is a deployment bootstrap code, **not email-delivered OTP verification**.
+**Teacher** — Log in → select workspace → create class and roster → create session → display rotating QR → review flagged selfies → finalise unflagged provisional submissions after the session → export records. Teachers can also mark attendance manually or prepare an encrypted offline roster.
 
-## Initial platform Super Admin
+**Student** — Open the QR link `/checkin?t=...` → enter roster student ID → grant camera access → capture selfie → acknowledge photo collection notice → submit → receive a provisional confirmation. No student profile, login, account, gallery upload, or attendance dashboard.
 
-Configured email: **Armaan.watts2007@gmail.com**. The first activation creates a `platform_admins` record with role `superadmin` and an owner-level personal HQ workspace. Platform Super Admin is recorded but does **not** bypass workspace access control or grant silent access to other institutions' student records. Full platform governance tooling remains future work.
+**Administrator** — Manages rosters, correction rights, class assignments and audit history. The founding platform Super Admin + workspace creator retains an audited self-publication override for custom role drafts. Finalised records can be amended by authorised administrators with a reason.
 
-### First setup
+## Architecture
 
-1. Provision a persistent database and application secret. For Render, review the attached `render.yaml` and its **paid Starter service + 1 GB disk** before approving.
-2. Generate a random 10-digit setup code privately and calculate its SHA-256 hash; set the hash as `ATTENDEASE_BOOTSTRAP_CODE_SHA256` in Render secret environment settings. Keep the plaintext code private and never put it in Git.
-3. Set `ATTENDEASE_BOOTSTRAP_EMAIL=Armaan.watts2007@gmail.com`, `ATTENDEASE_DEMO_SEED=0`, `ATTENDEASE_PUBLIC_DEMO=0` and `ATTENDEASE_SIGNUPS_ENABLED=0`.
-4. Visit the deployed site. The first-screen activation asks for the configured email, the 10-digit code and a **new password of at least 14 characters**.
-5. After success, the activation endpoint refuses another initial account. Remove `ATTENDEASE_BOOTSTRAP_CODE_SHA256` from the Render environment afterward. Sign in with your chosen password.
+- FastAPI backend, responsive editorial teacher dashboard, standalone mobile student check-in page.
+- Existing Neon PostgreSQL (or SQLite for local development). **Non-destructive schema additions**: `checkin_tickets` and `selfie_checkins`. Legacy student-account and attendance tables are preserved for archival integrity; student-only login is disabled.
+- HMAC-signed `AE3` QR rotates every **30 seconds**. Each valid scan mints a separate **3-minute, one-use submission ticket**. Teacher's session must be in its scheduled window. QR availability does not prove physical presence or prevent off-site forwarding.
+- Live browser camera captures a JPEG. Server enforces image dimensions/byte limits, re-encodes JPEG, strips metadata, and encrypts it with AES-GCM using a key derived from the persistent `ATTENDEASE_SECRET`.
+- Selfies are stored as encrypted private database data and returned only to authorised class teachers/admins through authenticated, no-store endpoints; no facial recognition or public image URLs.
+- One submission per roster ID per session. Conflicts with an existing manual status are flagged. Valid submissions remain `unconfirmed` pending teacher finalisation. After class, an authorised teacher can batch-finalise unflagged submissions as Present; flagged/rejected submissions remain unresolved for manual review.
+- Photo payloads are blanked after **48 hours by default** (1–72 configurable) on the next application/database activity after expiry. On a sleeping free-tier instance, actual deletion may be delayed; schedule an external purge job for a guaranteed deadline.
+- Existing class, membership, workspace, report and audit access checks remain. Administrator attendance amendments require a documented reason and are audited.
 
-The code expires two hours after the running process starts and is rate-limited; if expired, rotate the setup hash and restart the service. Setup-code possession alone is **not proof of ownership of the email address**. Configure proper email-verification/password-reset delivery before real users onboard.
+## Deployment feature flag
 
-## Local run
+To prevent unapproved selfie collection, **photo-based check-in is disabled by default**. Configure `ATTENDEASE_SELFIE_CHECKIN_ENABLED=1` only after the institution approves the pilot's photo policy, provides a non-photo manual alternative, and validates access controls. The teacher dashboard supports the new QR UI but the server will return `503` while the feature is disabled.
+
+Never enable shared demo accounts in a production deployment. Store secrets only in Render environment settings, never GitHub.
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | Private persistent PostgreSQL connection URL, e.g. Neon |
+| `ATTENDEASE_SECRET` | Long, persistent, random server secret. **Do not rotate without re-encrypting existing photos.** |
+| `ATTENDEASE_SECURE_COOKIE` | `1` behind HTTPS |
+| `ATTENDEASE_PRODUCTION` | `1` to enforce production boot checks |
+| `ATTENDEASE_DEMO_SEED` | `0` for live |
+| `ATTENDEASE_PUBLIC_DEMO` | `0` for live |
+| `ATTENDEASE_SIGNUPS_ENABLED` | `0` until teacher invitations and verification are implemented |
+| `ATTENDEASE_SELFIE_CHECKIN_ENABLED` | `0` by default; set `1` only after institution-approved safeguards |
+| `ATTENDEASE_SELFIE_RETENTION_HOURS` | 48 by default; min 1, max 72 |
+| `ATTENDEASE_BOOTSTRAP_EMAIL` | Existing owner email for a fresh installation's Super Admin setup |
+| `RESEND_API_KEY` / `ATTENDEASE_FROM_EMAIL` | Optional verification/recovery email; requires verified sender |
+
+See [`docs/TEACHER_ONLY_ARCHITECTURE.md`](docs/TEACHER_ONLY_ARCHITECTURE.md) for the threat model and limitations.
+
+## Local development
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-dev.txt
-export ATTENDEASE_SECRET=$(python -c 'import secrets;print(secrets.token_hex(48))')
-export ATTENDEASE_BOOTSTRAP_EMAIL='Armaan.watts2007@gmail.com'
-# Set ATTENDEASE_BOOTSTRAP_CODE_SHA256 to the SHA-256 of a privately generated code.
+pip install -r requirements.txt -r requirements-dev.txt
+export ATTENDEASE_DEMO_SEED=1 # Synthetic local fixture only
+export ATTENDEASE_SELFIE_CHECKIN_ENABLED=1 # Local synthetic QA only
 python -m uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
-Open <http://127.0.0.1:8000>. The app will show initial owner activation when no users exist.
+Open <http://127.0.0.1:8000>. Test local accounts are synthetic only (see `tests/test_app.py`). `pytest -q` runs the backend regression suite. Camera requires localhost or HTTPS; a student should scan the displayed QR on a phone with connectivity to the server. Do not use real student photos in development.
 
-## Tests
+## Limitations before official university use
 
-```bash
-python -m pytest -q
-```
+- School/university authorisation and institutional privacy notices are not independently verified.
+- MFA, secure teacher invitations, role recovery and email verification for all staff are incomplete. The Resend branch supports initial owner verification and password reset but sending still needs configuration.
+- No proof of physical presence, liveness detection, biometric comparison or reliable protection against shared QR/ID impersonation. **Do not make punitive decisions solely from selfies.**
+- Browser camera capture can be forged by a modified client; the server cannot independently prove the file came from an actual camera.
+- Free hosting may sleep. Confirm database backup/restore, monitoring, abuse controls and a scheduled photo-erasure process before real use.
+- Existing student accounts and attendance records are retained but student sign-in and new student-account linking are disabled. Existing signed offline student QR challenges are retired. Teacher-only encrypted manual offline rosters remain available.
 
-## Known production blockers
+## License
 
-- User sign-up, invitations, password reset and verification emails are not complete.
-- Multi-factor authentication, institutional SSO, guardians and independent institution verification are not complete.
-- SQLite on a single paid Render instance provides persistence but not high availability; test restore procedures and plan PostgreSQL migration for scale.
-- The platform Super Admin role is recorded but cross-workspace governance workflows are not yet implemented.
-- Offline QR claims provide technical validation, not proof of classroom presence.
-- Full independent security testing and compliance assessment are outstanding.
+See `LICENSE` for the original project's terms.
 
-Do not claim certification, regulatory compliance or complete enterprise readiness from this release.
+## Platform Super Admin approvals (staged)
 
-## Free Render deployment
+An authenticated platform Super Admin can use the **Approvals** page to review pending role drafts, existing attendance appeals, and provisional or flagged selfie submissions **in a workspace where they are an active member**. The Super Admin can publish their own role drafts, assign a custom role to themselves, and review an attendance appeal even when they made the prior decision. Each override is explicitly identified in the audit log. Ordinary administrators retain existing separation-of-duties restrictions.
 
-`render-free.yaml` creates a free Render web service (with no persistent disk) and requires a private `DATABASE_URL` pointing to a separate persistent PostgreSQL database, such as Neon Free. This prevents losing login accounts and attendance on Render idle shutdown. The application auto-initializes its schema at startup.
-
-**Important:** Free hosting is intended for a personal evaluation or submission preview, **not official educational records**. No email-delivered OTP, MFA, verified institutions, disaster-recovery testing, or formal compliance assessment have been completed. Keep registration disabled and use fictitious classroom data.
-
-The first-owner activation uses a separately configured 10-digit deployment setup code. The setup code is *not* an email OTP; configure email verification and MFA before launching with actual users.
+This applies only to **internal application approvals**. It does not verify an institution, authorise access to other workspaces, replace consent for student photos, or permit bulk acceptance of flagged selfies. Teacher-only check-in and selfie collection remain disabled on the live deployment pending a separate approved release and privacy review. See `docs/SUPERADMIN_APPROVALS.md`.
