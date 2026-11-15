@@ -233,9 +233,11 @@ async function pageLearners(dest,clsId){
  const cid=clsId||state.rosterClass||available[0]?.id;state.rosterClass=cid;
  if(!cid){dest.innerHTML=heading('Class roster','No classes yet');return}
  const roster=await api(`/api/workspaces/${state.wid}/learners?class_id=${encodeURIComponent(cid)}`);
- dest.innerHTML=heading('CLASS ROSTER','Assigned student emails','Each student ID must be paired with one email. OTP codes go only to that address.')+
- `<div class="section-head"><h2>${esc(available.find(c=>c.id===cid)?.title||'Class')}</h2>${button('+ Add student','new-learner','primary')}</div>`+
- `<div class="card">${roster.map(l=>`<div class="list-row"><div><strong>${esc(l.name)}</strong><p class="muted small">${esc(l.student_code)} · ${esc(l.registered_email||'Email not yet assigned')}</p></div>${button('Edit email',`edit-email:${l.id}`,'outline')}</div>`).join('')||empty('No students yet','Add your students and their assigned emails to the roster.')}</div>`+
+ const assigned=roster.filter(l=>l.registered_email).length;
+ dest.innerHTML=heading('CLASS ROSTER','Allowed verification emails','Only teacher-assigned emails can receive attendance OTPs. Students cannot choose or change where a code is sent.')+
+ `<div class="section-head"><h2>${esc(available.find(c=>c.id===cid)?.title||'Class')}</h2><div class="actions">${button('Import allowed emails','import-allowed-emails','outline')}${button('+ Add student','new-learner','primary')}</div></div>`+
+ `<p class="muted small">${assigned} of ${roster.length} students have an assigned email. Import Student ID + Email pairs in bulk, or edit individual students below. OTP proves mailbox access, not physical presence.</p>`+
+ `<div class="card">${roster.map(l=>`<div class="list-row"><div><strong>${esc(l.name)}</strong><p class="muted small">${esc(l.student_code)} · ${esc(l.registered_email||'Email not yet assigned')}</p></div>${button(l.registered_email?'Edit email':'Assign email',`edit-email:${l.id}`,'outline')}</div>`).join('')||empty('No students yet','Add students to the roster first, then assign emails allowed to receive codes.')}</div>`+
  `<p>${button('← Back to timetable','back-class','outline')}</p>`;
 }
 async function pageSessions(dest){
@@ -370,6 +372,12 @@ async function openCreateClass(){
  ${field('Class name','title','text','','required')}${field('Class code','code','text','','required')}${field('Teacher email (optional)','teacher_email','email')}
  <button class="btn primary" type="submit">Create class</button></form>`);
 }
+function openAllowedEmailImport(){
+ if(!state.rosterClass)throw Error('Open a class roster first');
+ openModal(`<h2>Import allowed emails</h2><p class="muted small">Paste one student ID and its assigned email per line. Only students already enrolled in this class will be updated. No emails are sent during import.</p>
+ <form data-form="import-allowed-emails"><div class="field"><label for="allowed-email-csv">Student ID, Email</label><textarea id="allowed-email-csv" name="csv" rows="9" required maxlength="60000" spellcheck="false" placeholder="Student ID,Email&#10;STU001,student1@example.com&#10;STU002,student2@example.com"></textarea></div>
+ <p class="muted small">Up to 300 students per import. All rows are validated before saving; pending codes for changed recipients are invalidated.</p><button class="btn primary" type="submit">Save allowed emails</button></form>`);
+}
 async function openCreateLearner(){
  const classes=await api(`/api/workspaces/${state.wid}/classes`);
  openModal(`<h2>Add student to roster</h2><p class="muted small">No student account is created. OTPs will only be sent to this assigned email.</p><form data-form="new-learner">
@@ -454,7 +462,8 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='simple-session'){state.selectedSession=arg;state.page='simple-session';await render();return}
   if(action==='back-class'){state.page='class-detail';await render();return}
   if(action==='projector'){window.open('/projector/'+encodeURIComponent(arg),'_blank','noopener');return}
-  if(action==='edit-email'){
+   if(action==='import-allowed-emails'){openAllowedEmailImport();return}
+   if(action==='edit-email'){
     const roster=await api(`/api/workspaces/${state.wid}/learners?class_id=${encodeURIComponent(state.rosterClass)}`);
     const l=roster.find(x=>x.id===arg);if(!l)throw Error('Student not found');
     openModal(`<h2>Update assigned email</h2><p class="muted small">${esc(l.name)} · ${esc(l.student_code)}</p><form data-form="edit-email"><input type="hidden" name="learner_id" value="${esc(l.id)}">${field('Student email','email','email',l.registered_email||'','required')}<button class="btn primary">Save email</button></form>`);return;
@@ -548,7 +557,11 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
      result=await api(`/api/workspaces/${state.wid}/sessions`,{method:'POST',body:{class_id:v.class_id,title:v.title,starts_at:start.toISOString(),duration_min:mins}});
      closeModal();toast('Attendance scheduled');state.selectedSession=result.id;state.page='simple-session';await render();return;
   }
-  if(name==='edit-email'){
+   if(name==='import-allowed-emails'){
+      const result=await api(`/api/workspaces/${state.wid}/classes/${encodeURIComponent(state.rosterClass)}/allowed-emails`,{method:'POST',body:{csv:v.csv}});
+      closeModal();toast(`${result.changed} emails saved · ${result.unchanged} already assigned`);await render();return;
+   }
+   if(name==='edit-email'){
      await api(`/api/workspaces/${state.wid}/learners/${v.learner_id}/registered-email`,{method:'POST',body:{email:v.email,class_id:state.rosterClass}});
      closeModal();toast('Assigned email updated');await render();return;
   }
