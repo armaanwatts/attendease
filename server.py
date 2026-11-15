@@ -1144,16 +1144,107 @@ async def update_registered_email(wid:str,learner_id:str,req:Request):
         check_workspace_writable(c,wid)
         learner=one(c,'SELECT l.id FROM learners l JOIN enrolments e ON e.learner_id=l.id WHERE l.id=? AND l.workspace_id=? AND e.class_id=?',(learner_id,wid,cid))
         if not learner: error('Student not enrolled in this class',404)
-        existing=one(c,'SELECT learner_id FROM learner_emails WHERE learner_id=?',(learner_id,))
+        existing=one(c,'SELECT email FROM learner_emails WHERE learner_id=?',(learner_id,))
+        if existing and existing['email'].lower()==email:
+            return {'ok':True,'changed':False}
+        c.execute('BEGIN IMMEDIATE')
         try:
             if existing:
                 c.execute('UPDATE learner_emails SET email=? WHERE learner_id=?',(email,learner_id))
             else:
                 c.execute('INSERT INTO learner_emails VALUES (?,?,?)',(learner_id,wid,email))
+            # An OTP sent to the previous recipient must stop working immediately.
+            c.execute('DELETE FROM checkin_email_challenges WHERE learner_id=?',(learner_id,))
+            audit(c,wid,user['id'],'roster.email_updated',{'learner_id':learner_id,'class_id':cid})
+            c.execute('COMMIT')
         except sqlite3.IntegrityError:
+            c.execute('ROLLBACK')
             error('Email address is already assigned to another student in this workspace',409)
-        audit(c,wid,user['id'],'roster.email_updated',{'learner_id':learner_id,'class_id':cid})
-    return {'ok':True}
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+    return {'ok':True,'changed':True}
+
+
+@app.post('/api/workspaces/{wid}/classes/{cid}/allowed-emails')
+async def import_class_allowed_emails(wid:str,cid:str,req:Request):
+    """Assign roster-bound OTP recipients in one atomic teacher-controlled batch.
+
+    Input is a two-column CSV (Student ID, Email), optionally with a header.
+    Only existing learners enrolled in this class can receive an email; the
+    submitted list never authorises an arbitrary address at check-in time.
+    """
+    d=await body(req)
+    raw=d.get('csv','')
+    if not isinstance(raw,str) or not raw.strip() or len(raw.encode('utf-8'))>60000:
+        error('Paste a CSV list of Student ID,Email (maximum 60 KB)',400)
+    try:
+        parsed=list(csv.reader(io.StringIO(raw),strict=True))
+    except (csv.Error,UnicodeError):
+        error('Could not parse CSV: check quotes and separators',400)
+    parsed=[r for r in parsed if any(cell.strip() for cell in r)]
+    if parsed and len(parsed[0])==2 and parsed[0][0].strip().lower().replace(' ','_') in ('student_id','student_code','id') and parsed[0][1].strip().lower() in ('email','assigned_email'):
+        parsed=parsed[1:]
+    if not 1<=len(parsed)<=300:
+        error('Paste between 1 and 300 students per import',400)
+    updates=[]
+    ids=set();emails=set()
+    for n,values in enumerate(parsed,1):
+        if len(values)!=2:
+            error(f'Row {n} must contain exactly Student ID, Email',400)
+        student_code=values[0].strip().upper()
+        email=values[1].strip().lower()
+        if not 1<=len(student_code)<=50:
+            error(f'Row {n} has an invalid student ID',400)
+        if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email) or len(email)>254:
+            error(f'Row {n} has an invalid email address',400)
+        if student_code in ids:
+            error(f'Student ID {student_code} appears more than once',400)
+        if email in emails:
+            error(f'Email address on row {n} appears more than once',400)
+        ids.add(student_code);emails.add(email)
+        updates.append((student_code,email))
+    with db() as c:
+        user,cl=require_class(req,c,wid,cid,'roster.view')
+        check_workspace_writable(c,wid)
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            roster=rows(c,'''SELECT l.id,l.student_code,le.email FROM learners l
+                             JOIN enrolments e ON e.learner_id=l.id
+                             LEFT JOIN learner_emails le ON le.learner_id=l.id
+                             WHERE l.workspace_id=? AND e.class_id=?''',(wid,cid))
+            by_code={}
+            for learner in roster:
+                key=learner['student_code'].upper()
+                if key in by_code:
+                    error('Class has ambiguous student IDs. Contact your administrator.',409)
+                by_code[key]=learner
+            changes=[]
+            for student_code,email in updates:
+                learner=by_code.get(student_code)
+                if not learner:
+                    error(f'{student_code} is not enrolled in this class. Add the student to the roster first.',400)
+                other=one(c,'SELECT learner_id FROM learner_emails WHERE workspace_id=? AND LOWER(email)=?',(wid,email))
+                if other and other['learner_id']!=learner['id']:
+                    error(f'Email for {student_code} is already assigned to another student',409)
+                if not learner['email'] or learner['email'].lower()!=email:
+                    changes.append((learner['id'],email, bool(learner['email'])))
+            for learner_id,email,has_email in changes:
+                if has_email:
+                    c.execute('UPDATE learner_emails SET email=? WHERE learner_id=?',(email,learner_id))
+                else:
+                    c.execute('INSERT INTO learner_emails VALUES (?,?,?)',(learner_id,wid,email))
+                c.execute('DELETE FROM checkin_email_challenges WHERE learner_id=?',(learner_id,))
+            audit(c,wid,user['id'],'roster.allowed_emails_imported',
+                  {'class_id':cid,'submitted':len(updates),'changed':len(changes)})
+            c.execute('COMMIT')
+        except sqlite3.IntegrityError:
+            c.execute('ROLLBACK')
+            error('One or more emails are already assigned to another student',409)
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+    return {'ok':True,'submitted':len(updates),'changed':len(changes),'unchanged':len(updates)-len(changes)}
 
 
 @app.post('/api/workspaces/{wid}/enrol')

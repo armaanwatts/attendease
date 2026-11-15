@@ -110,3 +110,48 @@ def test_expired_classroom_window_disables_qr_and_projector_stats(site):
     assert post(c,'/api/auth/login',{'email':'teacher@attendease.local','password':'Demo123!'}).status_code==200
     assert c.get('/api/sessions/lecture-live/student-qr.png').status_code==409
     assert c.get('/api/sessions/lecture-live/projector-status').json()['closed'] is True
+
+
+def test_teacher_bulk_assigns_only_roster_students_and_emails(site):
+    s,c,mail=site
+    assert post(c,'/api/auth/login',{'email':'teacher@attendease.local','password':'Demo123!'}).status_code==200
+    url='/api/workspaces/york-demo/classes/cs101/allowed-emails'
+    first=post(c,url,{'csv':'Student ID,Email\nSTU002,riya.updated@college.example\nSTU003,om@college.example\n'})
+    assert first.status_code==200,first.text
+    assert first.json()=={'ok':True,'submitted':2,'changed':2,'unchanged':0}
+    roster=c.get('/api/workspaces/york-demo/learners',params={'class_id':'cs101'}).json()
+    values={r['student_code']:r.get('registered_email') for r in roster}
+    assert values['STU002']=='riya.updated@college.example'
+    assert values['STU003']=='om@college.example'
+    again=post(c,url,{'csv':'STU002,riya.updated@college.example\nSTU003,om@college.example'})
+    assert again.status_code==200 and again.json()['unchanged']==2
+    # An unknown student fails the entire batch, preserving the previous recipient.
+    failed=post(c,url,{'csv':'STU002,another@college.example\nUNKNOWN,new@college.example'})
+    assert failed.status_code==400
+    with s.db() as db:
+        row=s.one(db,"SELECT email FROM learner_emails WHERE learner_id='learner-riya'")
+        assert row['email']=='riya.updated@college.example'
+    collision=post(c,url,{'csv':'STU003,riya.updated@college.example'})
+    assert collision.status_code==409
+    assert post(c,url,{'csv':'STU002,foo@college.example\nSTU003,foo@college.example'}).status_code==400
+    assert post(c,'/api/workspaces/coach-space/classes/cs101/allowed-emails',{'csv':'STU002,bad@example.com'}).status_code in (403,404)
+    with s.db() as db:
+        event=s.one(db,"SELECT payload FROM audits WHERE event='roster.allowed_emails_imported' ORDER BY rowid DESC LIMIT 1")
+        assert event and 'riya.updated@college.example' not in event['payload']
+
+
+def test_otp_to_previous_recipient_revoked_when_teacher_changes_email(site):
+    s,c,mail=site
+    t=ticket(s,c)
+    r=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002'})
+    assert r.status_code==200 and mail[0][0]=='riya@college.example'
+    old_code=re.search(r'\b\d{6}\b',mail[0][1]).group(0)
+    assert post(c,'/api/auth/login',{'email':'teacher@attendease.local','password':'Demo123!'}).status_code==200
+    x=post(c,'/api/workspaces/york-demo/classes/cs101/allowed-emails',{'csv':'STU002,new.riya@college.example'})
+    assert x.status_code==200,x.text
+    assert post(c,'/api/auth/logout').status_code==200
+    assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':old_code}).status_code==401
+    fresh=post(c,'/api/public/checkin/request-code',{'ticket':t,'student_id':'STU002'})
+    assert fresh.status_code==200 and mail[-1][0]=='new.riya@college.example'
+    valid_code=re.search(r'\b\d{6}\b',mail[-1][1]).group(0)
+    assert post(c,'/api/public/checkin/verify-code',{'ticket':t,'code':valid_code}).status_code==200
