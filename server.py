@@ -23,6 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -323,6 +324,18 @@ def init_db():
                 title TEXT NOT NULL, code TEXT NOT NULL, teacher_id TEXT REFERENCES users(id),
                 created_at TEXT NOT NULL, UNIQUE(workspace_id,code)
             );
+            CREATE TABLE IF NOT EXISTS teaching_timetable (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                class_id TEXT NOT NULL REFERENCES classes(id),
+                teacher_id TEXT NOT NULL REFERENCES users(id),
+                weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),
+                start_local TEXT NOT NULL, end_local TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(class_id,weekday,start_local)
+            );
+            CREATE INDEX IF NOT EXISTS ix_timetable_teacher_day ON teaching_timetable(workspace_id,teacher_id,weekday,start_local);
             CREATE TABLE IF NOT EXISTS learners (
                 id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
                 name TEXT NOT NULL, student_code TEXT NOT NULL,
@@ -639,6 +652,8 @@ def require_session(req,c,sid,perm='session.manage'):
     if not sess:
         error('Session not found',404)
     user=require_workspace(req,c,sess['workspace_id'],perm,sess['class_id'])
+    if sess['state']=='cancelled':
+        error('This attendance session was deleted',410)
     return user,sess
 
 
@@ -965,6 +980,97 @@ async def create_class(wid:str,req:Request):
         return {'id':cid}
 
 
+def valid_timetable_clock(value, label):
+    if not isinstance(value,str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',value):
+        error(f'{label} must use 24-hour HH:MM time',400)
+    return value
+
+
+def timetable_authorise(c, req, wid, class_id):
+    user, cl = require_class(req,c,wid,class_id,'session.create')
+    if not cl['teacher_id']:
+        error('Assign a teacher to the class first',400)
+    return user, cl
+
+
+def timetable_slot_input(data):
+    try: weekday=int(data.get('weekday',-1))
+    except (TypeError,ValueError): error('Choose a valid weekday',400)
+    if weekday not in range(7): error('Choose a valid weekday',400)
+    start=valid_timetable_clock(data.get('start_local'),'Start time')
+    end=valid_timetable_clock(data.get('end_local'),'End time')
+    duration=(int(end[:2])*60+int(end[3:]))-(int(start[:2])*60+int(start[3:]))
+    if not 5 <= duration <= 480: error('Lesson must be between 5 minutes and 8 hours and end on the same day',400)
+    room=str(data.get('room','')).strip()
+    if len(room)>80: error('Room name must be 80 characters or fewer',400)
+    return weekday,start,end,room
+
+
+def timetable_overlap(c,wid,teacher_id,weekday,start,end,except_id=''):
+    return one(c,'''SELECT id FROM teaching_timetable
+                    WHERE workspace_id=? AND teacher_id=? AND weekday=?
+                      AND start_local<? AND end_local>? AND id<>? LIMIT 1''',
+               (wid,teacher_id,weekday,end,start,except_id))
+
+
+@app.get('/api/workspaces/{wid}/timetable')
+def get_timetable(wid:str,req:Request,include_all:bool=False):
+    with db() as c:
+        user=require_workspace(req,c,wid)
+        w=one(c,'SELECT timezone FROM workspaces WHERE id=?',(wid,))
+        try: current_day=datetime.now(ZoneInfo(w['timezone'])).date().isoformat()
+        except (KeyError,ValueError): current_day=datetime.now(timezone.utc).date().isoformat()
+        if include_all and not (membership(c,user['id'],wid)['base_role'] in ('owner','admin') or is_platform_superadmin(c,user['id'])):
+            error('Only an administrator can view all teacher timetables',403)
+        records=rows(c,'''SELECT t.*, cl.title class_title, cl.code class_code, u.name teacher_name
+                       FROM teaching_timetable t JOIN classes cl ON cl.id=t.class_id
+                       JOIN users u ON u.id=t.teacher_id
+                       WHERE t.workspace_id=? ORDER BY t.weekday,t.start_local''',(wid,))
+        if not include_all:
+            records=[slot for slot in records if slot['teacher_id']==user['id']]
+        return {'today':current_day,'timezone':w['timezone'],'slots':records}
+
+
+@app.post('/api/workspaces/{wid}/timetable')
+async def add_timetable_slot(wid:str,req:Request):
+    data=await body(req)
+    class_id=clean_string(data.get('class_id'),'Class ID',80)
+    weekday,start,end,room=timetable_slot_input(data)
+    with db() as c:
+        user,cl=timetable_authorise(c,req,wid,class_id)
+        check_workspace_writable(c,wid)
+        # Concurrency-safe in SQLite; PostgreSQL conflict checks are protected by a
+        # transaction and the exact-slot uniqueness constraint.
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            if timetable_overlap(c,wid,cl['teacher_id'],weekday,start,end):
+                error('This teacher already has a lesson during that time',409)
+            slot_id=uid()
+            c.execute('INSERT INTO teaching_timetable VALUES (?,?,?,?,?,?,?,?,?)',
+                      (slot_id,wid,class_id,cl['teacher_id'],weekday,start,end,room,now()))
+            audit(c,wid,user['id'],'timetable.slot_created',
+                  {'slot_id':slot_id,'class_id':class_id,'weekday':weekday,'start':start,'end':end})
+            c.execute('COMMIT')
+        except sqlite3.IntegrityError:
+            c.execute('ROLLBACK'); error('This timetable slot already exists',409)
+        except Exception:
+            c.execute('ROLLBACK');raise
+        return {'id':slot_id}
+
+
+@app.delete('/api/workspaces/{wid}/timetable/{slot_id}')
+def delete_timetable_slot(wid:str,slot_id:str,req:Request):
+    with db() as c:
+        user=require_workspace(req,c,wid)
+        slot=one(c,'SELECT * FROM teaching_timetable WHERE id=? AND workspace_id=?',(slot_id,wid))
+        if not slot: error('Timetable slot not found',404)
+        require_class(req,c,wid,slot['class_id'],'session.create')
+        check_workspace_writable(c,wid)
+        c.execute('DELETE FROM teaching_timetable WHERE id=? AND workspace_id=?',(slot_id,wid))
+        audit(c,wid,user['id'],'timetable.slot_removed',{'slot_id':slot_id,'class_id':slot['class_id']})
+        return {'ok':True}
+
+
 @app.get('/api/workspaces/{wid}/learners')
 def list_learners(wid:str,req:Request,class_id:str|None=None):
     with db() as c:
@@ -1072,9 +1178,9 @@ def list_sessions(wid:str,req:Request,class_id:str|None=None):
             return rows(c,'''SELECT DISTINCT s.*,cl.title class_title FROM class_sessions s
                              JOIN classes cl ON cl.id=s.class_id JOIN enrolments e ON e.class_id=cl.id
                              JOIN learners l ON l.id=e.learner_id
-                             WHERE s.workspace_id=? AND l.linked_user_id=? ORDER BY s.starts_at DESC''',(wid,user['id']))
+                             WHERE s.workspace_id=? AND s.state<>'cancelled' AND l.linked_user_id=? ORDER BY s.starts_at DESC''',(wid,user['id']))
         result=rows(c,'''SELECT s.*,cl.title class_title FROM class_sessions s
-                         JOIN classes cl ON cl.id=s.class_id WHERE s.workspace_id=?
+                         JOIN classes cl ON cl.id=s.class_id WHERE s.workspace_id=? AND s.state<>'cancelled'
                          ORDER BY s.starts_at DESC LIMIT 150''',(wid,))
         return [s for s in result if (not class_id or s['class_id']==class_id) and
                 (has_permission(c,user['id'],wid,'class.view',s['class_id']) or
@@ -1098,12 +1204,48 @@ async def create_session(wid:str,req:Request):
         user,cl=require_class(req,c,wid,cid,'session.create')
         check_workspace_writable(c,wid)
         sid=uid(); end=start+timedelta(minutes=duration)
-        c.execute('INSERT INTO class_sessions VALUES (?,?,?,?,?,?,?,?,?)',
-                  (sid,wid,cid,title,start.isoformat(timespec='seconds'),end.isoformat(timespec='seconds'),
-                   'open' if start<=datetime.now(timezone.utc) else 'scheduled',user['id'],now()))
-        c.execute('INSERT INTO challenges VALUES (?,?,?,?)',(uid(),sid,secrets.token_hex(20),now()))
-        audit(c,wid,user['id'],'session.created',{'session_id':sid,'class_id':cid,'starts_at':start.isoformat()})
+        starts_at=start.isoformat(timespec='seconds'); ends_at=end.isoformat(timespec='seconds')
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            if one(c, """SELECT id FROM class_sessions WHERE workspace_id=? AND class_id=?
+                         AND starts_at=? AND ends_at=? AND state<>'cancelled' LIMIT 1""",
+                   (wid,cid,starts_at,ends_at)):
+                error('An attendance session already exists for this class and time. Delete the accidental duplicate or use the existing session.',409)
+            c.execute('INSERT INTO class_sessions VALUES (?,?,?,?,?,?,?,?,?)',
+                      (sid,wid,cid,title,starts_at,ends_at,
+                       'open' if start<=datetime.now(timezone.utc) else 'scheduled',user['id'],now()))
+            c.execute('INSERT INTO challenges VALUES (?,?,?,?)',(uid(),sid,secrets.token_hex(20),now()))
+            audit(c,wid,user['id'],'session.created',{'session_id':sid,'class_id':cid,'starts_at':start.isoformat()})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK');raise
         return {'id':sid}
+
+
+@app.delete('/api/sessions/{sid}')
+def delete_empty_attendance_session(sid:str,req:Request):
+    """Remove a mistaken attendance window from the timetable without losing any history."""
+    with db() as c:
+        user,s=require_session(req,c,sid,'session.manage')
+        check_workspace_writable(c,s['workspace_id'])
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            # Students may have already started an OTP flow. Never hide a session
+            # with student claims, issued email codes, photos or attendance records.
+            for table in ('attendance','claims','selfie_checkins','appeals','checkin_email_challenges'):
+                if one(c,f'SELECT 1 AS found FROM {table} WHERE session_id=? LIMIT 1',(sid,)):
+                    error('This session already has student activity or attendance records. It cannot be deleted; use an audited correction instead.',409)
+            if one(c,"SELECT state FROM class_sessions WHERE id=? AND state='cancelled'",(sid,)):
+                error('This attendance session was already deleted',410)
+            c.execute("UPDATE class_sessions SET state='cancelled' WHERE id=?",(sid,))
+            audit(c,s['workspace_id'],user['id'],'session.deleted',
+                  {'session_id':sid,'class_id':s['class_id'],'title':s['title'],
+                   'starts_at':s['starts_at'],'ends_at':s['ends_at'],
+                   'preserved_for_audit':True})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK');raise
+    return {'ok':True,'message':'Attendance session removed from the timetable.'}
 
 
 @app.get('/api/sessions/{sid}')
