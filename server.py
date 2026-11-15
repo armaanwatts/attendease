@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -67,7 +68,7 @@ BOOTSTRAP_CODE_HASH = os.environ.get('ATTENDEASE_BOOTSTRAP_CODE_SHA256', '').low
 BOOTSTRAP_FAILURES = []
 BOOTSTRAP_EXPIRY = time.time() + 2 * 3600
 RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip()
-EMAIL_FROM = os.environ.get('ATTENDEASE_FROM_EMAIL', '').strip()
+EMAIL_FROM = ' '.join(os.environ.get('ATTENDEASE_FROM_EMAIL', '').split())
 EMAIL_ENABLED = bool(RESEND_API_KEY and EMAIL_FROM and '@' in EMAIL_FROM)
 EMAIL_FAILURES: dict[str, list[float]] = {}
 PRODUCTION = os.environ.get('ATTENDEASE_PRODUCTION', '0') == '1'
@@ -135,8 +136,17 @@ def email_throttle(ip: str, purpose: str) -> None:
     EMAIL_FAILURES[key] = recent
 
 
+class ResendDeliveryError(RuntimeError):
+    """Safe diagnostic category; no recipient, message, API key, or raw provider response."""
+    def __init__(self, kind: str, http_status: int | None = None, provider_type: str = 'unknown'):
+        super().__init__('Email delivery failed')
+        self.kind = kind
+        self.http_status = http_status
+        self.provider_type = provider_type
+
+
 def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
-    """Resend HTTPS API; never log credentials or one-time codes."""
+    """Resend HTTPS API; never log credentials, recipient addresses or one-time codes."""
     if not EMAIL_ENABLED:
         error('Email delivery is not configured', 503)
     payload = json.dumps({
@@ -144,7 +154,7 @@ def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
         'to': [recipient],
         'subject': subject,
         'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
-                '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\n', '<br>') + '</p>'
+                '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\\n', '<br>') + '</p>'
                 '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
     }).encode()
     request = urllib.request.Request(
@@ -155,11 +165,22 @@ def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             if response.status not in (200, 201, 202):
-                raise RuntimeError('Email service returned an unexpected status')
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-        # Avoid including exception body/headers in logs: provider errors may contain metadata.
-        raise RuntimeError('Unable to send email through the configured provider') from None
-
+                raise ResendDeliveryError('unexpected_response', int(response.status))
+    except urllib.error.HTTPError as exc:
+        # Parse only the provider's structured error type; the raw body could contain PII.
+        kind = 'unknown'
+        try:
+            provider = json.loads(exc.read(2048).decode('utf-8', 'replace'))
+            candidate = provider.get('name') or provider.get('code')
+            if isinstance(candidate, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', candidate):
+                kind = candidate
+        except (ValueError, UnicodeError, AttributeError, TypeError):
+            pass
+        logging.warning('resend_send_rejected http_status=%s provider_type=%s', exc.code, kind)
+        raise ResendDeliveryError('provider_rejected', int(exc.code), kind) from None
+    except (urllib.error.URLError, TimeoutError):
+        logging.warning('resend_send_network_error')
+        raise ResendDeliveryError('network_error') from None
 
 async def issue_email_code(recipient: str, purpose: str, ip: str) -> None:
     if not EMAIL_ENABLED:
@@ -700,6 +721,54 @@ def health():
 def setup_status():
     with db() as c:
         return {'required': not bool(one(c, 'SELECT id FROM users LIMIT 1')), 'email_enabled': EMAIL_ENABLED}
+
+
+@app.post('/api/workspaces/{wid}/admin/test-email')
+async def admin_test_resend_email(wid: str, req: Request):
+    """Explicit user-triggered connectivity test; only to the authenticated Super Admin."""
+    await body(req)
+    with db() as c:
+        user = require_workspace(req, c, wid)
+        if not is_platform_superadmin(c, user['id']):
+            error('Only the platform Super Admin can test email delivery', 403)
+        recipient = user['email']
+    if not EMAIL_ENABLED:
+        error('Resend is not configured: add RESEND_API_KEY and ATTENDEASE_FROM_EMAIL in Render', 503)
+    email_throttle('admin:' + user['id'], 'resend_diagnostic')
+    try:
+        await asyncio.to_thread(
+            deliver_email_sync, recipient, 'AttendEase Resend connection test',
+            'This is a connection test from your AttendEase Super Admin account. No attendance code is included.'
+        )
+    except ResendDeliveryError as exc:
+        hints = {
+            401: 'Authentication rejected: check the RESEND_API_KEY value on the Render service.',
+            403: 'Resend rejected sending permissions or the sender domain. Verify Sending for theinnovationcircle.online and the key restriction.',
+            422: 'Resend rejected a field in the email request. Check ATTENDEASE_FROM_EMAIL and its verified domain.',
+            429: 'Resend rate limit reached. Wait before testing again.',
+        }
+        hint = hints.get(exc.http_status, 'Check Resend API Logs for this request; no email was accepted.')
+        if exc.kind == 'network_error':
+            hint = 'Render could not reach the Resend API over HTTPS. Inspect Render logs and retry.'
+        detail = 'Resend email test failed'
+        if exc.http_status is not None:
+            detail += ' (HTTP ' + str(exc.http_status) + '; ' + exc.provider_type + ')'
+        detail += '. ' + hint
+        with db() as c:
+            audit(c, wid, user['id'], 'email.connection_test_failed',
+                  {'kind': exc.kind, 'http_status': exc.http_status, 'provider_type': exc.provider_type})
+        return JSONResponse({'detail': detail, 'status': 'failed',
+                             'http_status': exc.http_status, 'provider_type': exc.provider_type},
+                            status_code=502)
+    except Exception:
+        logging.exception('resend_send_unexpected_error_no_email_content_logged')
+        with db() as c:
+            audit(c, wid, user['id'], 'email.connection_test_failed', {'kind': 'unexpected'})
+        error('Resend test failed unexpectedly. Check Render logs for resend_send_unexpected_error.', 502)
+    with db() as c:
+        audit(c, wid, user['id'], 'email.connection_test_accepted', {'provider': 'resend'})
+    return {'ok': True, 'status': 'accepted_by_resend',
+            'message': 'Resend accepted the test request. Check the inbox and spam folder for your Super Admin email.'}
 
 
 @app.post('/api/setup/email-code')
