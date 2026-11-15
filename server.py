@@ -1942,10 +1942,14 @@ def student_qr_image(sid:str,req:Request):
 
 @app.get('/api/public/checkin/start')
 def start_public_checkin(req:Request,t:str=''):
-    require_selfie_feature()
+    # Preview the QR and class without collecting real student data.
+    # Ticket issuance, OTP email, selfie upload and attendance remain disabled.
     throttle_public(req,'start',600)
     with db() as c:
         s=require_rotating_qr(c,t)
+        if not (SELFIE_CHECKIN_ENABLED and (EMAIL_ENABLED or not STUDENT_EMAIL_OTP_REQUIRED)):
+            return {'preview_only':True,'session_title':s['title'],
+                    'message':'QR preview only. Student email verification and selfie attendance are not available for this session. No attendance was recorded. Ask your teacher to mark attendance manually.'}
         ticket_id=uid()
         expire=min(int(time.time())+720,int(parse_time(s['ends_at']).timestamp()))
         until=datetime.fromtimestamp(expire,timezone.utc).isoformat(timespec='seconds')
