@@ -6,7 +6,7 @@ const esc = val=>String(val??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;'
 const when = value=>value?new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'—';
 const short = value=>value?new Date(value).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'—';
 const app=$('#app');
-let state={publicDemo:false,signupsEnabled:false,setupRequired:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null};
+let state={publicDemo:false,signupsEnabled:false,setupRequired:false,emailEnabled:false,me:null,wid:null,page:'overview',workspace:null,selectedSession:null,unlocked:null,nav:null,scanTimer:null,scanStream:null};
 const ROLES=['owner','admin','teacher','student'];
 
 async function api(path, opts={}){
@@ -46,7 +46,7 @@ function saveSnapshot(){localStorage.setItem('ae_snapshot',JSON.stringify(state.
 
 async function boot(){
  try{const status=await api('/api/health');state.publicDemo=Boolean(status.public_demo);state.signupsEnabled=Boolean(status.signups_enabled)}catch{}
- try{const setup=await api('/api/setup/status');state.setupRequired=Boolean(setup.required)}catch{}
+ try{const setup=await api('/api/setup/status');state.setupRequired=Boolean(setup.required);state.emailEnabled=Boolean(setup.email_enabled)}catch{}
  if(navigator.serviceWorker?.register){navigator.serviceWorker.register('/sw.js').catch(console.warn)}
  window.addEventListener('online',()=>{toast('Back online — you can synchronise pending attendance');syncClaims().catch(()=>{});render();});
  window.addEventListener('offline',()=>{toast('Offline mode enabled');render()});
@@ -65,6 +65,8 @@ function dataWorkspace(){return state.me?.workspaces?.some(w=>w.id===state.wid)}
 function renderLogin(mode='login'){
  if(state.setupRequired && !state.publicDemo)mode='setup';
  if(state.publicDemo)mode='login';
+ const recovery = mode==='recover' || mode==='reset';
+ const title=mode==='setup'?'Activate your owner account':mode==='register'?'Create an educator workspace':mode==='recover'?'Reset your password':mode==='reset'?'Choose a new password':'Sign in to your workspace';
  app.innerHTML=`<div class="login-wrap"><div class="login-art">
   <div class="brand"><img class="brand-symbol" src="/static/logo-mark.webp" alt=""/><div>AttendEase<div class="brand-sub">EDUCATION PLATFORM</div></div></div>
   <div><div class="eyebrow" style="color:#9adfd6">Attend. Learn. Thrive.</div>
@@ -72,19 +74,24 @@ function renderLogin(mode='login'){
   <p>Built for educators, schools and universities. Online when you need it. Offline when you don't.</p></div>
   <div class="login-extra tiny" style="color:#9fb4cb">Open-source · Offline-first · Institution-controlled</div></div>
   <div class="login-panel"><div class="login-form">
-  <div class="eyebrow">Welcome to AttendEase</div><h2>${mode==='setup'?'Activate your owner account':mode==='register'?'Create an educator workspace':'Sign in to your workspace'}</h2>
-  <p class="muted small">${state.publicDemo?'An interactive academic submission demo with synthetic records only. Do not enter real student or personal information.':mode==='register'?'A personal teaching workspace can start immediately.':'Sign in to access your workspace.'}</p>
+  <div class="eyebrow">Welcome to AttendEase</div><h2>${title}</h2>
+  <p class="muted small">${state.publicDemo?'Synthetic records only — public demonstration.':mode==='setup'?'Confirm the installation setup code and verify ownership of the registered email address.':recovery?'Verification codes expire in 10 minutes and can only be used once.':'Sign in securely to access your workspace.'}</p>
   <form data-form="${mode}" class="stack">
   ${mode==='register'?field('Your name','name','text','','required'):''}
   ${field('Email address','email','email','','required autocomplete="email"')}
-  ${mode==='setup'?field('One-time setup code','code','text','','required inputmode="numeric" pattern="[0-9]{10}" maxlength="10" autocomplete="one-time-code"'):''}
-  ${field(mode==='setup'?'Create a password (14+ characters)':'Password','password','password','','required minlength="'+(mode==='setup'?'14':'8')+'"')}
-  <button class="btn primary" type="submit" style="padding:14px">${mode==='setup'?'Activate account':mode==='register'?'Create workspace':'Sign in'} →</button></form>
-  ${state.publicDemo?`<div class="notice warn" role="note">Shared public demo · Your changes are visible to other visitors and may reset. Synthetic sample information only.</div>`:mode==='setup'?'<div class="notice" role="note">The initial owner can activate this installation once with the deployment setup code. The code is not emailed automatically.</div>':state.signupsEnabled?`<div class="divider"></div><div class="actions"><button class="btn outline" data-click="auth:${mode==='register'?'login':'register'}">${mode==='register'?'Already have an account? Sign in':'Create educator account'}</button></div>`:'<p class="muted small">New account registration is currently invitation-only.</p>'}
-  ${state.publicDemo?`<div class="divider"></div><div class="small strong">Try the seeded local demo</div><div class="grid two" style="margin-top:10px">
-  ${[['admin@attendease.local','Institution Admin'],['governor@attendease.local','Second Approver'],['teacher@attendease.local','Teacher'],['student@attendease.local','Student'],['coach@attendease.local','Independent Tutor']].map(v=>`<button class="demo-btn" data-click="demo:${esc(v[0])}">${esc(v[1])}</button>`).join('')}
-  </div><p class="muted tiny" style="margin-top:12px">Demo password: <strong>Demo123!</strong> · Use synthetic sample records only.</p>`:''}</div></div></div>`;
+  ${mode==='setup'?field('Installation setup code','code','text','','required inputmode="numeric" pattern="[0-9]{10}" maxlength="10" autocomplete="off"'):''}
+  ${mode==='setup' && state.emailEnabled?field('Email verification code','email_code','text','','required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"'):''}
+  ${mode==='reset'?field('Email verification code','code','text','','required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"'):''}
+  ${!['recover'].includes(mode)?field(mode==='setup'||mode==='reset'?'New password (14+ characters)':'Password','password','password','','required minlength="'+(mode==='setup'||mode==='reset'?'14':'8')+'" autocomplete="'+(mode==='login'?'current-password':'new-password')+'"'):''}
+  <button class="btn primary" type="submit" style="padding:14px">${mode==='setup'?'Activate account':mode==='recover'?'Send reset code':mode==='reset'?'Update password':mode==='register'?'Create workspace':'Sign in'} →</button></form>
+  ${mode==='setup' && state.emailEnabled?'<button type="button" class="btn outline" data-click="send-owner-email-code">Email my verification code</button>':''}
+  ${mode==='login' && state.emailEnabled?'<div class="actions"><button class="btn ghost" data-click="auth:recover">Forgot password?</button></div>':''}
+  ${recovery?'<div class="actions"><button class="btn ghost" data-click="auth:login">Back to sign in</button></div>':''}
+  ${mode==='setup' && !state.emailEnabled?'<div class="notice warn">Email delivery has not been configured. The setup code alone does not verify email ownership. Do not onboard other users.</div>':''}
+  ${state.publicDemo?'<div class="notice warn">Synthetic classroom information only. Do not enter real student data.</div>':state.signupsEnabled?`<div class="divider"></div><div class="actions"><button class="btn outline" data-click="auth:${mode==='register'?'login':'register'}">${mode==='register'?'Already have an account? Sign in':'Create educator account'}</button></div>`:'<p class="muted small">Public registration is currently disabled.</p>'}
+  </div></div></div>`;
 }
+
 function renderShell(){
  const w=workspace();
  const tabs=isStudent()?[
@@ -410,6 +417,7 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='nav'){stopCamera();state.page=arg;state.selectedSession=null;await render();return}
   if(action==='refresh'){await render();return}
   if(action==='auth'){renderLogin(arg);return}
+  if(action==='send-owner-email-code'){const email=$('[name=email]')?.value;const code=$('[name=code]')?.value;await api('/api/setup/email-code',{method:'POST',body:{email,code}});toast('Verification code requested. Check your email.');return}
   if(action==='demo'){$('[name=email]').value=arg;$('[name=password]').value='Demo123!';toast('Demo credentials filled. Select Sign in.');return}
   if(action==='logout'){
     stopCamera();if(navigator.onLine)await api('/api/auth/logout',{method:'POST'});
@@ -457,7 +465,9 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
  const button=form.querySelector('[type=submit]');if(button)button.disabled=true;
  try{
   let result;
-  if(name==='setup'){result=await api('/api/setup/activate',{method:'POST',body:v});state.setupRequired=false;toast('Account activated. Sign in with the new password.');renderLogin('login');return}
+  if(name==='setup'){result=await api('/api/setup/activate',{method:'POST',body:v});state.setupRequired=false;toast('Account activated. Sign in with your new password.');renderLogin('login');return}
+  if(name==='recover'){result=await api('/api/auth/password-reset/request',{method:'POST',body:v});toast(result.message);renderLogin('reset');const el=$('[name=email]');if(el)el.value=v.email;return}
+  if(name==='reset'){result=await api('/api/auth/password-reset/confirm',{method:'POST',body:v});toast('Password updated. Sign in with your new password.');renderLogin('login');return}
   if(name==='login'){result=await api('/api/auth/login',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=state.me.workspaces[0]?.id;state.page='overview';toast('Signed in');await render();return}
   if(name==='register'){result=await api('/api/auth/register',{method:'POST',body:v});toast(result.message);renderLogin();return}
   if(name==='new-workspace'){result=await api('/api/workspaces',{method:'POST',body:v});state.me=await api('/api/me');saveSnapshot();state.wid=result.id;localStorage.setItem('ae_workspace',state.wid);state.page='overview';closeModal();toast(result.status==='demo'?'Demo-only institutional workspace created':'Educator workspace created');await render();return}

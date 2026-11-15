@@ -5,6 +5,10 @@ Local-first demonstration, not a certified academic records system. See docs/SEC
 from __future__ import annotations
 
 import csv
+import asyncio
+import html
+import urllib.request
+import urllib.error
 import hashlib
 import hmac
 import io
@@ -50,6 +54,10 @@ BOOTSTRAP_EMAIL = os.environ.get('ATTENDEASE_BOOTSTRAP_EMAIL', '').strip().lower
 BOOTSTRAP_CODE_HASH = os.environ.get('ATTENDEASE_BOOTSTRAP_CODE_SHA256', '').lower()
 BOOTSTRAP_FAILURES = []
 BOOTSTRAP_EXPIRY = time.time() + 2 * 3600
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip()
+EMAIL_FROM = os.environ.get('ATTENDEASE_FROM_EMAIL', '').strip()
+EMAIL_ENABLED = bool(RESEND_API_KEY and EMAIL_FROM and '@' in EMAIL_FROM)
+EMAIL_FAILURES: dict[str, list[float]] = {}
 PRODUCTION = os.environ.get('ATTENDEASE_PRODUCTION', '0') == '1'
 if PRODUCTION:
     if DEMO_SEED or PUBLIC_DEMO:
@@ -97,6 +105,87 @@ def clean_string(value: Any, field: str, size=120) -> str:
     if not isinstance(value, str) or not (1 <= len(value.strip()) <= size):
         error(f'{field} must be 1–{size} characters')
     return value.strip()
+
+
+def email_digest(purpose: str, recipient: str, code: str) -> str:
+    return hmac.new(APP_SECRET, f'{purpose}:{recipient}:{code}'.encode(), hashlib.sha256).hexdigest()
+
+
+def email_throttle(ip: str, purpose: str) -> None:
+    """Bound per-client issuance in addition to the persistent recipient limit."""
+    key = f'{purpose}:{ip}'
+    recent = [x for x in EMAIL_FAILURES.get(key, []) if time.time() - x < 3600]
+    if len(recent) >= 15:
+        error('Please try again later', 429)
+    recent.append(time.time())
+    EMAIL_FAILURES[key] = recent
+
+
+def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
+    """Resend HTTPS API; never log credentials or one-time codes."""
+    if not EMAIL_ENABLED:
+        error('Email delivery is not configured', 503)
+    payload = json.dumps({
+        'from': EMAIL_FROM,
+        'to': [recipient],
+        'subject': subject,
+        'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
+                '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\n', '<br>') + '</p>'
+                '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
+    }).encode()
+    request = urllib.request.Request(
+        'https://api.resend.com/emails', data=payload,
+        headers={'Authorization': 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if response.status not in (200, 201, 202):
+                raise RuntimeError('Email service returned an unexpected status')
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        # Avoid including exception body/headers in logs: provider errors may contain metadata.
+        raise RuntimeError('Unable to send email through the configured provider') from None
+
+
+async def issue_email_code(recipient: str, purpose: str, ip: str) -> None:
+    if not EMAIL_ENABLED:
+        error('Email delivery is not configured', 503)
+    email_throttle(ip, purpose)
+    issued = now()
+    floor = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='seconds')
+    with db() as c:
+        prior = one(c, 'SELECT COUNT(*) n FROM email_challenges WHERE recipient=? AND purpose=? AND created_at>?',
+                    (recipient, purpose, floor))
+        if prior and prior['n'] >= 3:
+            error('Too many codes requested. Try again later.', 429)
+        code = f'{secrets.randbelow(1000000):06d}'
+        challenge_id = uid()
+        c.execute('INSERT INTO email_challenges (id,purpose,recipient,code_hash,expires_at,attempts,used_at,created_at) '
+                  'VALUES (?,?,?,?,?,0,NULL,?)',
+                  (challenge_id, purpose, recipient, email_digest(purpose, recipient, code),
+                   (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec='seconds'), issued))
+    subject = 'AttendEase verification code' if purpose == 'owner_activation' else 'Reset your AttendEase password'
+    message = f'Your one-time code is {code}. It expires in 10 minutes. Never share it with anyone.'
+    try:
+        await asyncio.to_thread(deliver_email_sync, recipient, subject, message)
+    except Exception:
+        with db() as c:
+            c.execute('DELETE FROM email_challenges WHERE id=?', (challenge_id,))
+        error('Could not send the email. Check the sender configuration.', 503)
+
+
+def consume_email_code(c, recipient: str, purpose: str, code: str) -> bool:
+    if not isinstance(code, str) or not re.fullmatch(r'\d{6}', code):
+        return False
+    rec = one(c, 'SELECT * FROM email_challenges WHERE recipient=? AND purpose=? ORDER BY created_at DESC LIMIT 1',
+              (recipient, purpose))
+    if not rec or rec['used_at'] or rec['attempts'] >= 5 or parse_time(rec['expires_at']) <= datetime.now(timezone.utc):
+        return False
+    c.execute('UPDATE email_challenges SET attempts=attempts+1 WHERE id=?', (rec['id'],))
+    if not hmac.compare_digest(email_digest(purpose, recipient, code), rec['code_hash']):
+        return False
+    c.execute('UPDATE email_challenges SET used_at=? WHERE id=?', (now(), rec['id']))
+    return True
 
 
 def password_hash(password: str) -> str:
@@ -192,6 +281,14 @@ def init_db():
                 user_id TEXT PRIMARY KEY REFERENCES users(id), role TEXT NOT NULL CHECK(role='superadmin'),
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS email_challenges (
+                id TEXT PRIMARY KEY, purpose TEXT NOT NULL, recipient TEXT NOT NULL,
+                code_hash TEXT NOT NULL, expires_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_email_challenges_recipient
+                ON email_challenges(recipient,purpose,created_at);
             CREATE TABLE IF NOT EXISTS login_sessions (
                 token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
                 expires_at TEXT NOT NULL
@@ -543,7 +640,26 @@ def health():
 @app.get('/api/setup/status')
 def setup_status():
     with db() as c:
-        return {'required': not bool(one(c, 'SELECT id FROM users LIMIT 1'))}
+        return {'required': not bool(one(c, 'SELECT id FROM users LIMIT 1')), 'email_enabled': EMAIL_ENABLED}
+
+
+@app.post('/api/setup/email-code')
+async def initial_owner_email_code(req: Request):
+    if not BOOTSTRAP_EMAIL or not BOOTSTRAP_CODE_HASH or DEMO_SEED or PUBLIC_DEMO:
+        error('Owner setup is unavailable', 403)
+    d = await body(req)
+    email = str(d.get('email', '')).strip().lower()
+    setup_code = str(d.get('code', '')).strip()
+    # Require the out-of-band provisioning secret before sending to avoid a public email-bombing endpoint.
+    if email != BOOTSTRAP_EMAIL or not hmac.compare_digest(
+        hashlib.sha256(setup_code.encode()).hexdigest(), BOOTSTRAP_CODE_HASH
+    ) or time.time() > BOOTSTRAP_EXPIRY:
+        error('Invalid activation credentials', 401)
+    with db() as c:
+        if one(c, 'SELECT id FROM users LIMIT 1'):
+            error('Owner setup already completed', 409)
+    await issue_email_code(email, 'owner_activation', req.client.host if req.client else 'unknown')
+    return {'ok': True, 'message': 'If the email configuration is valid, a verification code was sent.'}
 
 
 @app.post('/api/setup/activate')
@@ -560,6 +676,7 @@ async def activate_first_owner(req: Request):
     supplied_email = str(data.get('email', '')).strip().lower()
     supplied_code = str(data.get('code', '')).strip()
     password = data.get('password', '')
+    email_code = str(data.get('email_code', '')).strip()
     if supplied_email != BOOTSTRAP_EMAIL or len(supplied_code) != 10 or not supplied_code.isdigit() or not hmac.compare_digest(
         hashlib.sha256(supplied_code.encode()).hexdigest(), BOOTSTRAP_CODE_HASH
     ):
@@ -574,6 +691,9 @@ async def activate_first_owner(req: Request):
         try:
             if one(c, 'SELECT id FROM users LIMIT 1'):
                 error('Initial owner is already configured', 409)
+            if EMAIL_ENABLED and not consume_email_code(c, supplied_email, 'owner_activation', email_code):
+                c.execute('COMMIT')  # persist the failed attempt counter
+                error('Invalid or expired email verification code', 401)
             user_id, workspace_id = uid(), uid()
             c.execute('INSERT INTO users VALUES (?,?,?,?,?)',
                       (user_id, 'Armaan Watts', supplied_email, password_hash(password), now()))
@@ -587,7 +707,8 @@ async def activate_first_owner(req: Request):
                   {'owner_email': supplied_email})
             c.execute('COMMIT')
         except Exception:
-            c.execute('ROLLBACK')
+            try: c.execute('ROLLBACK')
+            except Exception: pass
             raise
     return {'ok': True, 'message': 'Initial owner created. Sign in using your new password.'}
 
@@ -614,6 +735,48 @@ async def login(req:Request):
     response=JSONResponse({'ok':True})
     response.set_cookie('ae_session',token,httponly=True,secure=SECURE_COOKIE,samesite='lax',max_age=12*3600,path='/')
     return response
+
+
+@app.post('/api/auth/password-reset/request')
+async def request_password_reset(req: Request):
+    if not EMAIL_ENABLED:
+        error('Email password recovery is not configured', 503)
+    d = await body(req)
+    recipient = str(d.get('email', '')).strip().lower()
+    if len(recipient) > 254 or '@' not in recipient:
+        error('Enter a valid email address')
+    with db() as c:
+        exists = bool(one(c, 'SELECT id FROM users WHERE email=?', (recipient,)))
+    if exists:
+        await issue_email_code(recipient, 'password_reset', req.client.host if req.client else 'unknown')
+    return {'ok': True, 'message': 'If an account exists, a password reset code will be emailed.'}
+
+
+@app.post('/api/auth/password-reset/confirm')
+async def confirm_password_reset(req: Request):
+    if not EMAIL_ENABLED:
+        error('Email password recovery is not configured', 503)
+    d = await body(req)
+    recipient = str(d.get('email', '')).strip().lower()
+    code = str(d.get('code', '')).strip()
+    password = d.get('password', '')
+    if not isinstance(password, str) or not 14 <= len(password) <= 256:
+        error('Choose a password of 14–256 characters')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            user = one(c, 'SELECT id FROM users WHERE email=?', (recipient,))
+            if not user or not consume_email_code(c, recipient, 'password_reset', code):
+                c.execute('COMMIT')  # persist failed attempt counter
+                error('Invalid or expired recovery code', 401)
+            c.execute('UPDATE users SET pw_hash=? WHERE id=?', (password_hash(password), user['id']))
+            c.execute('DELETE FROM login_sessions WHERE user_id=?', (user['id'],))
+            c.execute('COMMIT')
+        except Exception:
+            try: c.execute('ROLLBACK')
+            except Exception: pass
+            raise
+    return {'ok': True, 'message': 'Password changed. Please sign in again.'}
 
 
 @app.post('/api/auth/logout')
