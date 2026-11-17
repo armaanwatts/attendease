@@ -1031,7 +1031,7 @@ async def invite_workspace_teacher(wid: str, req: Request):
     d = await body(req)
     name = clean_string(d.get('name', ''), 'Teacher name')
     email = clean_string(d.get('email', ''), 'Teacher email', 254).lower()
-    if not re.fullmatch(r'[^@\\s]+@[^@\\s]+\\.[^@\\s]+', email):
+    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         error('Enter a valid teacher email address')
     if not EMAIL_ENABLED:
         error('Email delivery is required to invite a teacher', 503)
@@ -1060,8 +1060,8 @@ async def invite_workspace_teacher(wid: str, req: Request):
     try:
         await asyncio.to_thread(
             deliver_email_sync, email, 'You are invited to teach on AttendEase',
-            f'{name}, you have been invited to join {ws["name"]} as a teacher on AttendEase.\\n'
-            f'Open this secure invitation link to set up your teacher account: {link}\\n'
+            f'{name}, you have been invited to join {ws["name"]} as a teacher on AttendEase.\n'
+            f'Open this secure invitation link to set up your teacher account: {link}\n'
             'This invitation expires in 48 hours. If you did not expect it, ignore this email.'
         )
     except Exception:
@@ -1155,6 +1155,41 @@ def list_classes(wid:str,req:Request):
                         WHERE cl.workspace_id=? ORDER BY cl.title''',(wid,))
         return [r for r in allcls if has_permission(c,user['id'],wid,'class.view',r['id']) or
                   has_permission(c,user['id'],wid,'class.manage',r['id'])]
+
+
+@app.post('/api/workspaces/{wid}/classes/{cid}/assign-teacher')
+async def assign_workspace_class_teacher(wid: str, cid: str, req: Request):
+    d=await body(req)
+    new_teacher_id=d.get('teacher_id')
+    with db() as c:
+        user=require_workspace(req,c,wid)
+        if not is_platform_superadmin(c,user['id']):
+            error('Only the platform Super Admin can assign teachers',403)
+        check_workspace_writable(c,wid)
+        cls=one(c,'SELECT * FROM classes WHERE id=? AND workspace_id=?',(cid,wid))
+        if not cls:
+            error('Class not found',404)
+        teacher=one(c,'''SELECT u.id,u.name FROM users u JOIN memberships m ON m.user_id=u.id
+                        WHERE u.id=? AND m.workspace_id=? AND m.active=1 AND m.base_role='teacher' ''',
+                    (new_teacher_id,wid))
+        if not teacher:
+            error('Choose an active teacher in this workspace',400)
+        slots=rows(c,'SELECT * FROM teaching_timetable WHERE workspace_id=? AND class_id=?',(wid,cid))
+        for slot in slots:
+            if timetable_overlap(c,wid,teacher['id'],slot['weekday'],slot['start_local'],slot['end_local'],slot['id']):
+                error('Teacher already has a lesson overlapping this class timetable. Resolve the timetable conflict first.',409)
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            c.execute('UPDATE classes SET teacher_id=? WHERE id=? AND workspace_id=?',(teacher['id'],cid,wid))
+            c.execute('UPDATE teaching_timetable SET teacher_id=? WHERE workspace_id=? AND class_id=?',
+                      (teacher['id'],wid,cid))
+            audit(c,wid,user['id'],'class.teacher_assigned',
+                  {'class_id':cid,'new_teacher_id':teacher['id'],'old_teacher_id':cls['teacher_id']})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+    return {'ok':True,'message':'Teacher assigned to class and teaching timetable.'}
 
 
 @app.post('/api/workspaces/{wid}/classes')
