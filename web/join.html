@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Join AttendEase as a teacher</title>
+<link rel="stylesheet" href="/static/styles.css">
+<style>body{min-height:100vh;background:var(--bg,#f5f7fb);padding:28px 16px}.join-card{max-width:520px;margin:5vh auto;padding:30px;background:var(--card,#fff);border-radius:18px;box-shadow:0 12px 40px rgba(10,30,60,.1)}.join-card h1{font-size:28px;margin:10px 0}.join-card .field{margin:16px 0}.join-card input{width:100%}.join-card .notice{margin:12px 0}#join-message{min-height:24px}.hidden{display:none!important}</style>
+<script src="/static/join.js" defer></script></head>
+<body><main class="join-card">
+<div class="eyebrow">AttendEase · Teacher invitation</div>
+<h1>Join your workspace</h1>
+<div id="join-message" role="status" aria-live="polite">Verifying your invitation…</div>
+<section id="join-details" class="hidden">
+<p id="join-workspace" class="muted"></p>
+<p id="join-email"></p>
+<form id="join-form" autocomplete="on">
+<div id="join-password-row" class="field">
+<label for="join-password">Create a password (14 characters minimum)</label>
+<input id="join-password" type="password" name="password" minlength="14" maxlength="256" required autocomplete="new-password" />
+</div>
+<button class="btn primary" type="submit" id="join-submit">Activate teacher access</button>
+</form>
+<p id="existing-note" class="muted small hidden">You already have an AttendEase account. Sign in using the invited email, then reopen this invitation link to join the new workspace.</p>
+<p><a href="/" class="btn outline">Return to AttendEase</a></p>
+</section>
+</main></body></html>
