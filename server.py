@@ -2136,8 +2136,12 @@ def normalise_selfie(value)->bytes:
 
 
 def erase_expired_photos(c):
-    c.execute("UPDATE selfie_checkins SET photo_cipher='' WHERE photo_cipher<>'' AND expires_at<?",(now(),))
-    c.execute('DELETE FROM checkin_tickets WHERE expires_at<?',(now(),))
+    # Remove expired dependent email challenges before deleting their parent tickets.
+    # Keep attendance and selfie metadata intact; redact only expired photo data.
+    cutoff=now()
+    c.execute("UPDATE selfie_checkins SET photo_cipher='' WHERE photo_cipher<>'' AND expires_at<?",(cutoff,))
+    c.execute('DELETE FROM checkin_email_challenges WHERE ticket_id IN (SELECT id FROM checkin_tickets WHERE expires_at<?)',(cutoff,))
+    c.execute('DELETE FROM checkin_tickets WHERE expires_at<?',(cutoff,))
 
 
 @app.get('/api/sessions/{sid}/projector-status')
