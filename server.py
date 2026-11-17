@@ -148,8 +148,8 @@ def branded_email_html(subject: str, message: str) -> str:
     """Accessible, email-client-friendly AttendEase transactional templates."""
     esc = html.escape
     brand = '#142b39'
-    safe_message = esc(message).replace('\\n', '<br>')
-    otp_match = re.search(r'\\b(\\d{6})\\b', message) if ('code' in subject.lower()) else None
+    safe_message = esc(message).replace('\n', '<br>')
+    otp_match = re.search(r'\b(\d{6})\b', message) if ('code' in subject.lower()) else None
     invite_match = re.search(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/join#token=[A-Za-z0-9_-]{30,200}', message)
     if invite_match and 'invited to teach' in subject.lower():
         person = message.split(', you have been invited', 1)[0].strip()
