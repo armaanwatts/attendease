@@ -2160,6 +2160,61 @@ def decrypt_selfie(blob:str,sid:str,checkin_id:str)->bytes:
     return AESGCM(key).decrypt(combined[:12],combined[12:],(sid+':'+checkin_id).encode())
 
 
+def require_one_visible_face(jpeg: bytes) -> None:
+    """Screen selfies for multiple people; detection is not identity verification.
+
+    A conservative server-side gate: never convert detection failures into an
+    accepted check-in. Teachers can mark attendance manually when detection fails.
+    """
+    try:
+        import cv2
+        import numpy as np
+        picture = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if picture is None:
+            error('Could not read the selfie. Please retake it.', 400)
+        gray = cv2.equalizeHist(cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY))
+        height, width = gray.shape
+        cascade_folder = cv2.data.haarcascades
+        filenames = ('haarcascade_frontalface_default.xml', 'haarcascade_profileface.xml')
+        models = [cv2.CascadeClassifier(cascade_folder + name) for name in filenames]
+        if any(model.empty() for model in models):
+            raise RuntimeError('OpenCV face-detection model unavailable')
+        candidates = []
+        for index, model in enumerate(models):
+            # Check both profile orientations; merge overlapping detections below.
+            for flipped in ([False] if index == 0 else [False, True]):
+                scan = cv2.flip(gray, 1) if flipped else gray
+                boxes = model.detectMultiScale(
+                    scan, scaleFactor=1.08, minNeighbors=4,
+                    minSize=(max(24, width // 18), max(24, height // 18)),
+                )
+                for x, y, w, h in boxes:
+                    if flipped:
+                        x = width - (x + w)
+                    candidates.append((int(x), int(y), int(w), int(h)))
+        faces = []
+        for candidate in sorted(candidates, key=lambda box: box[2] * box[3], reverse=True):
+            x, y, w, h = candidate
+            duplicate = False
+            for fx, fy, fw, fh in faces:
+                overlap = max(0, min(x + w, fx + fw) - max(x, fx)) * max(
+                    0, min(y + h, fy + fh) - max(y, fy))
+                if overlap / max(1, min(w * h, fw * fh)) > 0.30:
+                    duplicate = True
+                    break
+            if not duplicate:
+                faces.append(candidate)
+            if len(faces) > 1:
+                error('More than one face detected. Take a selfie alone, with nobody else in the frame.', 400)
+        if len(faces) != 1:
+            error('No clear single face detected. Face the camera in good lighting or ask your teacher to mark attendance manually.', 400)
+    except HTTPException:
+        raise
+    except Exception:
+        logging.exception('selfie_face_detection_failed')
+        error('Selfie face verification is temporarily unavailable. Ask your teacher for manual attendance.', 503)
+
+
 def normalise_selfie(value)->bytes:
     if not isinstance(value,str) or not value.startswith('data:image/jpeg;base64,') or len(value)>275000:
         error('Take a new camera selfie. JPEG photos must be under 200 KB.',400)
@@ -2177,6 +2232,7 @@ def normalise_selfie(value)->bytes:
         image.save(output,format='JPEG',quality=74,optimize=True)
         data=output.getvalue()
         if len(data)>180000: error('Selfie is too large',413)
+        require_one_visible_face(data)
         return data
     except (UnidentifiedImageError, OSError, ValueError, binascii.Error):
         error('The camera image could not be decoded. Retake your selfie.',400)
