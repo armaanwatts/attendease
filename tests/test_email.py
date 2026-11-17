@@ -113,3 +113,77 @@ def test_superadmin_resend_diagnostics(email_app, monkeypatch):
 
     anonymous = TestClient(s.app)
     assert post(anonymous, f'/api/workspaces/{wid}/admin/test-email', {}).status_code == 401
+
+
+def test_superadmin_teacher_invitation_activation_and_class_assignment(email_app):
+    """Teacher account is activated only by the emailed token and scoped to one workspace."""
+    s,c,sent=email_app
+    assert post(c,'/api/setup/email-code',{'email':'owner@example.org','code':'1234567890'}).status_code==200
+    code=extract_code(sent[-1][2])
+    assert post(c,'/api/setup/activate',{'email':'owner@example.org','code':'1234567890',
+             'email_code':code,'password':'OwnerSecretPassword!2026'}).status_code==200
+    assert post(c,'/api/auth/login',{'email':'owner@example.org',
+             'password':'OwnerSecretPassword!2026'}).status_code==200
+    wid=c.get('/api/me').json()['workspaces'][0]['id']
+
+    klass=post(c,f'/api/workspaces/{wid}/classes',
+               {'title':'Programming','code':'CS100'})
+    assert klass.status_code==200, klass.text
+    class_id=klass.json()['id']
+
+    invite=post(c,f'/api/workspaces/{wid}/teacher-invitations',
+                {'name':'Test Instructor','email':'instructor@example.org'})
+    assert invite.status_code==200, invite.text
+    assert len(sent)>=2
+    assert sent[-1][0]=='instructor@example.org'
+    match=re.search(r'/join#token=([A-Za-z0-9_-]+)',sent[-1][2])
+    assert match, sent[-1][2]
+    token=match.group(1)
+    assert c.get('/join').status_code==200
+
+    preview=post(c,'/api/public/teacher-invitations/preview',{'token':token})
+    assert preview.status_code==200,preview.text
+    assert preview.json()['existing_account'] is False
+
+    accepted=post(c,'/api/public/teacher-invitations/accept',
+                  {'token':token,'password':'VerySecureTeacherPassword2026!'})
+    assert accepted.status_code==200,accepted.text
+    assert post(c,'/api/public/teacher-invitations/accept',
+                {'token':token,'password':'VerySecureTeacherPassword2026!'}).status_code==410
+
+    teachers=c.get(f'/api/workspaces/{wid}/members').json()
+    teacher=next(m for m in teachers if m['email']=='instructor@example.org')
+    assert teacher['base_role']=='teacher' and teacher['active']
+
+    assigned=post(c,f'/api/workspaces/{wid}/classes/{class_id}/assign-teacher',
+                  {'teacher_id':teacher['id']})
+    assert assigned.status_code==200,assigned.text
+
+    assert post(c,'/api/auth/logout',{}).status_code==200
+    assert post(c,'/api/auth/login',{'email':'instructor@example.org',
+              'password':'VerySecureTeacherPassword2026!'}).status_code==200
+    my_classes=c.get(f'/api/workspaces/{wid}/classes')
+    assert my_classes.status_code==200 and [item['id'] for item in my_classes.json()]==[class_id]
+
+    denied=post(c,f'/api/workspaces/{wid}/teacher-invitations',
+                {'name':'Unauthorized Invite','email':'other@example.org'})
+    assert denied.status_code==403
+
+
+def test_teacher_invitation_fails_closed_when_email_not_sent(email_app,monkeypatch):
+    s,c,sent=email_app
+    assert post(c,'/api/setup/email-code',{'email':'owner@example.org','code':'1234567890'}).status_code==200
+    code=extract_code(sent[-1][2])
+    assert post(c,'/api/setup/activate',{'email':'owner@example.org','code':'1234567890',
+             'email_code':code,'password':'OwnerSecretPassword!2026'}).status_code==200
+    assert post(c,'/api/auth/login',{'email':'owner@example.org',
+             'password':'OwnerSecretPassword!2026'}).status_code==200
+    wid=c.get('/api/me').json()['workspaces'][0]['id']
+
+    def failed_delivery(*args):
+        raise s.ResendDeliveryError('provider_rejected',403,'validation_error')
+    monkeypatch.setattr(s,'deliver_email_sync',failed_delivery)
+    failed=post(c,f'/api/workspaces/{wid}/teacher-invitations',
+                {'name':'Test Instructor','email':'instructor@example.org'})
+    assert failed.status_code==503
+    assert c.get(f'/api/workspaces/{wid}/teacher-invitations').json()==[]
