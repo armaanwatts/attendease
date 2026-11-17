@@ -340,6 +340,14 @@ def init_db():
                 base_role TEXT NOT NULL CHECK(base_role IN ('owner','admin','teacher','student')),
                 active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(workspace_id,user_id)
             );
+            CREATE TABLE IF NOT EXISTS teacher_invitations (
+                id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                email TEXT NOT NULL, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                expires_at TEXT NOT NULL, accepted_at TEXT, created_by TEXT NOT NULL REFERENCES users(id),
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_teacher_invitations_workspace
+                ON teacher_invitations(workspace_id,email,created_at);
             CREATE TABLE IF NOT EXISTS classes (
                 id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
                 title TEXT NOT NULL, code TEXT NOT NULL, teacher_id TEXT REFERENCES users(id),
@@ -1003,6 +1011,134 @@ def members(wid:str,req:Request):
         require_workspace(req,c,wid,'role.assign')
         return rows(c,'''SELECT u.id,u.name,u.email,m.base_role,m.active
                          FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.workspace_id=? ORDER BY u.name''',(wid,))
+
+
+@app.get('/api/workspaces/{wid}/teacher-invitations')
+def list_teacher_invitations(wid: str, req: Request):
+    with db() as c:
+        user = require_workspace(req, c, wid)
+        if not is_platform_superadmin(c, user['id']):
+            error('Only the platform Super Admin can manage teacher invitations', 403)
+        return rows(c, """SELECT id,name,email,expires_at,accepted_at,created_at
+                         FROM teacher_invitations WHERE workspace_id=?
+                         ORDER BY created_at DESC LIMIT 50""", (wid,))
+
+
+@app.post('/api/workspaces/{wid}/teacher-invitations')
+async def invite_workspace_teacher(wid: str, req: Request):
+    if PUBLIC_DEMO:
+        error('Teacher invitations are not available in public demo mode', 403)
+    d = await body(req)
+    name = clean_string(d.get('name', ''), 'Teacher name')
+    email = clean_string(d.get('email', ''), 'Teacher email', 254).lower()
+    if not re.fullmatch(r'[^@\\s]+@[^@\\s]+\\.[^@\\s]+', email):
+        error('Enter a valid teacher email address')
+    if not EMAIL_ENABLED:
+        error('Email delivery is required to invite a teacher', 503)
+    with db() as c:
+        user = require_workspace(req, c, wid)
+        if not is_platform_superadmin(c, user['id']):
+            error('Only the platform Super Admin can invite teachers', 403)
+        ws = check_workspace_writable(c, wid)
+        member = one(c, """SELECT m.active FROM memberships m JOIN users u ON u.id=m.user_id
+                          WHERE m.workspace_id=? AND LOWER(u.email)=?""", (wid,email))
+        if member and member['active']:
+            error('This email already belongs to an active workspace member', 409)
+        recent = one(c, "SELECT COUNT(*) n FROM teacher_invitations WHERE workspace_id=? AND email=? AND created_at>?",
+                     (wid,email,(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(timespec='seconds')))
+        if recent and recent['n'] >= 3:
+            error('Too many invitations for this address. Try again later.', 429)
+        invitation_id, token = uid(), secrets.token_urlsafe(32)
+        expires_at = (datetime.now(timezone.utc)+timedelta(hours=48)).isoformat(timespec='seconds')
+        c.execute('INSERT INTO teacher_invitations VALUES (?,?,?,?,?, ?,NULL,?,?)',
+                  (invitation_id,wid,email,name,hashlib.sha256(token.encode()).hexdigest(),
+                   expires_at,user['id'],now()))
+        audit(c,wid,user['id'],'teacher.invitation_created',{'invitation_id':invitation_id})
+    # Fragment tokens never enter HTTP access logs or the Referer header.
+    public_url = os.environ.get('ATTENDEASE_PUBLIC_URL','https://attendease-v2-free.onrender.com').rstrip('/')
+    link = public_url + '/join#token=' + token
+    try:
+        await asyncio.to_thread(
+            deliver_email_sync, email, 'You are invited to teach on AttendEase',
+            f'{name}, you have been invited to join {ws["name"]} as a teacher on AttendEase.\\n'
+            f'Open this secure invitation link to set up your teacher account: {link}\\n'
+            'This invitation expires in 48 hours. If you did not expect it, ignore this email.'
+        )
+    except Exception:
+        with db() as c:
+            c.execute('DELETE FROM teacher_invitations WHERE id=? AND accepted_at IS NULL',(invitation_id,))
+        error('Unable to email the teacher invitation. Check Resend diagnostics in Settings.', 503)
+    return {'ok':True,'message':'Invitation email submitted. The teacher can set a password using the emailed link.'}
+
+
+def get_valid_teacher_invite(c, token: str):
+    if not isinstance(token,str) or len(token)>200 or not re.fullmatch(r'[A-Za-z0-9_-]{30,200}', token):
+        error('Invalid invitation link', 400)
+    invitation=one(c, """SELECT i.*,w.name workspace_name,w.status workspace_status
+                         FROM teacher_invitations i JOIN workspaces w ON w.id=i.workspace_id
+                         WHERE i.token_hash=?""",(hashlib.sha256(token.encode()).hexdigest(),))
+    if not invitation or invitation['accepted_at'] or parse_time(invitation['expires_at'])<=datetime.now(timezone.utc):
+        error('This invitation has expired or was already used. Request a new one.', 410)
+    if invitation['workspace_status'] not in ('personal','pilot','verified'):
+        error('This workspace is not active', 403)
+    return invitation
+
+
+@app.post('/api/public/teacher-invitations/preview')
+async def preview_teacher_invitation(req: Request):
+    d = await body(req)
+    with db() as c:
+        invitation = get_valid_teacher_invite(c,d.get('token',''))
+        existing = bool(one(c,'SELECT id FROM users WHERE email=?',(invitation['email'],)))
+        return {'workspace':invitation['workspace_name'],'name':invitation['name'],
+                'email':invitation['email'],'expires_at':invitation['expires_at'],
+                'existing_account':existing}
+
+
+@app.post('/api/public/teacher-invitations/accept')
+async def accept_teacher_invitation(req: Request):
+    d = await body(req)
+    token = d.get('token','')
+    password = d.get('password','')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            invitation = get_valid_teacher_invite(c,token)
+            member = one(c,'SELECT id FROM users WHERE email=?',(invitation['email'],))
+            if member:
+                current = current_user(req,c)
+                if not current or current['id'] != member['id']:
+                    error('This email already has an account. Sign in using that email, then reopen your invitation.',401)
+                user_id=member['id']
+            else:
+                if not isinstance(password,str) or not 14<=len(password)<=256:
+                    error('Choose a password of 14–256 characters')
+                user_id=uid()
+                c.execute('INSERT INTO users VALUES (?,?,?,?,?)',
+                          (user_id,invitation['name'],invitation['email'],password_hash(password),now()))
+            existing=membership(c,user_id,invitation['workspace_id'])
+            if existing:
+                if existing['active']:
+                    error('Already an active member of this workspace',409)
+                c.execute("UPDATE memberships SET base_role='teacher',active=1 WHERE user_id=? AND workspace_id=?",
+                          (user_id,invitation['workspace_id']))
+            else:
+                c.execute('INSERT INTO memberships VALUES (?,?,?,1)',
+                          (invitation['workspace_id'],user_id,'teacher'))
+            c.execute('UPDATE teacher_invitations SET accepted_at=? WHERE id=? AND accepted_at IS NULL',
+                      (now(),invitation['id']))
+            audit(c,invitation['workspace_id'],user_id,'teacher.invitation_accepted',
+                  {'invitation_id':invitation['id'],'user_id':user_id})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+    return {'ok':True,'message':'Teacher access activated. Sign in to view your assigned classes.'}
+
+
+@app.get('/join')
+def teacher_invitation_page():
+    return FileResponse(WEB/'join.html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
 
 
 @app.get('/api/workspaces/{wid}/classes')
