@@ -212,14 +212,14 @@ async function pageClassDetail(dest){
 async function pageSimpleSession(dest){
  const sid=state.selectedSession;if(!sid){state.page='overview';await pageOverview(dest);return}
  const [d,p]=await Promise.all([api(`/api/sessions/${sid}`),api(`/api/sessions/${sid}/projector-status`)]);
- const s=d.session,now=Date.now(),active=now>=Date.parse(s.starts_at)&&now<=Date.parse(s.ends_at);
+ const s=d.session,now=Date.now(),active=['open','scheduled'].includes(s.state)&&now>=Date.parse(s.starts_at)&&now<=Date.parse(s.ends_at);
  const selfieQueue=await api(`/api/sessions/${sid}/selfie-checkins`);
  const submittedLearners=new Set((selfieQueue.items||[]).map(item=>item.learner_id));
  const needsAssistance=d.roster.filter(l=>!submittedLearners.has(l.id)&&!l.finalised&&!['present','absent','late','excused'].includes(l.status));
  dest.innerHTML=`<div class="eyebrow">${button('← Timetable','back-class','ghost')}</div>`+
  heading('ATTENDANCE',s.title,`${when(s.starts_at)} – ${new Date(s.ends_at).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`)+
  `<div class="grid three" style="margin-top:22px">${statCard(p.total,'Students enrolled','♙')}${statCard(p.checked_in,'QR + OTP + selfie submitted','✓')}${statCard(p.flagged,'Needs teacher attention','!')}</div>`+
- `<div class="actions" style="margin:14px 0">${button('Delete attendance session',`delete-attendance-session:${sid}`,'danger')}</div>`+
+ `<div class="actions" style="margin:14px 0">${active?button('Stop Attendance',`stop-attendance:${sid}`,'danger'):''}${button('Delete attendance session',`delete-attendance-session:${sid}`,'danger')}</div>`+
  `<div class="card" style="margin-top:16px"><h2>${active?'Attendance is open':now<Date.parse(s.starts_at)?'Attendance not started':'Attendance closed'}</h2>`+
  `<p class="muted small">Students must verify the code sent to their uniquely assigned email before their camera opens. Only aggregate numbers appear on the projector.</p>`+
  `${active&&p.qr_available?`<div class="center" style="margin:18px 0"><img id="session-inline-qr" class="qr-img" alt="Rotating attendance QR for this session" src="/api/sessions/${encodeURIComponent(sid)}/student-qr.png?v=${Math.floor(Date.now()/30000)}"><p id="session-inline-qr-clock" class="muted small">QR rotates every 30 seconds</p></div>`+button(p.enabled?'Display live QR on projector':'Preview rotating QR on projector',`projector:${sid}`,'primary'):notice('The QR becomes available during the scheduled start and stop times.','warn')}`+
@@ -291,7 +291,7 @@ async function showSession(sid){
  <div class="grid two" style="margin-top:20px">
  <div class="card"><h2>Rotating classroom QR</h2><p class="muted small">Students scan, enter their registered ID and take a live camera selfie. No account or student workspace is needed.</p>
   ${isOpen?`<img class="qr-img" id="student-live-qr" src="${qrUrl}?v=${Math.floor(Date.now()/30000)}" alt="Rotating classroom QR"><p class="small muted center" id="qr-clock">${state.selfieEnabled?'QR refreshes every 30 seconds':'QR preview · refreshes every 30 seconds'}</p>${!state.selfieEnabled?notice('Preview only. Student check-ins are disabled, so scanning does not mark attendance.','warn'):''}`:notice('QR becomes available while this session is within its scheduled time.','warn')}
- <p class="muted tiny center">Scanning is only the first step. A selfie submission is provisional, not proof of classroom presence.</p></div>
+ <p class="muted tiny center">Scanning is only the first step. A selfie submission is provisional, not proof of classroom presence.</p>${isOpen?`<div class="actions" style="justify-content:center;margin-top:14px">${button("Stop Attendance",`stop-attendance:${sid}`,"danger")}</div>`:""}</div>
  <div class="card"><h2>Teacher controls</h2>
  ${notice('New valid selfies are accepted provisionally. Flagged submissions require review; attendance is not auto-finalised.','warn')}
  <p class="muted small">Selfies are private, encrypted, and removed after a short retention period. Offer teacher-assisted attendance when a student cannot submit a selfie.</p>
@@ -582,6 +582,15 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='publish'){
     if(!confirm('Publish this role version? Publication can affect existing users.'))return;
     await api(`/api/role-drafts/${arg}/publish`,{method:'POST'});toast('Role published');await render();return
+  }
+  if(action==='stop-attendance'){
+    if(!window.confirm('Stop attendance immediately? The QR will close and all unfinished student OTP/selfie check-ins will be blocked. Existing submissions and teacher manual marking will remain available.'))return;
+    const result=await api(`/api/sessions/${encodeURIComponent(arg)}/stop`,{method:'POST'});
+    if(state.qrTimer){clearInterval(state.qrTimer);state.qrTimer=null}
+    toast(result.message);
+    if(state.page==='simple-session')await render();
+    else await showSession(arg);
+    return;
   }
   if(action==='manual'){
     await api(`/api/sessions/${arg}/manual`,{method:'POST',body:{learner_id:arg2,status:arg3,note:'Teacher manual marking'}});
