@@ -343,6 +343,12 @@ async function pageAppeals(dest){
 async function pageSettings(dest){
  const d=await api(`/api/workspaces/${state.wid}/overview`);const w=d.workspace;
  const audits=await api(`/api/workspaces/${state.wid}/audit`);
+ const teacherData=isSuperadmin()?{
+   members:await api(`/api/workspaces/${state.wid}/members`),
+   invitations:await api(`/api/workspaces/${state.wid}/teacher-invitations`),
+   classes:await api(`/api/workspaces/${state.wid}/classes`)
+ }:null;
+ const teachers=(teacherData?.members||[]).filter(m=>m.base_role==='teacher'&&m.active);
  dest.innerHTML=heading('Institution controls','Workspace settings','Govern attendance deadlines and inspect administrative changes.')+
  `<div class="grid two"><div class="card"><h2>Attendance policy</h2><form data-form="settings">
  ${field('QR synchronisation grace (hours)','grace_hours','number',w.grace_hours,'min="1" max="72"')}
@@ -351,7 +357,15 @@ async function pageSettings(dest){
  </div><div class="card"><h2>Workspace identity</h2><p><strong>${esc(w.name)}</strong></p><p class="small muted">Type: ${esc(w.kind)}<br>Verification: ${esc(w.status)}</p>
  ${notice(w.status==='demo'?'Verification pending: demo-only institutional workspace.':w.status==='pilot'?'Pilot is active for authorised use; external institutional verification and security controls remain pending.':'Workspace active.',(w.status==='demo'||w.status==='pilot')?'warn':'good')}</div></div>
  ${isSuperadmin()?'<div class="section-head"><h2>Resend email diagnostics</h2></div><div class="card"><p class="muted small">Test delivery to your own Super Admin email, separately from student QR and selfie attendance. No one-time code or API key is displayed.</p><button class="btn primary" data-click="test-resend-email">Send test email to my account</button></div>':''}
- <div class="section-head"><h2>Recent audit events</h2></div><div class="card">${audits.slice(0,30).map(a=>rowCard('◷',a.event,(a.actor||'System')+' · '+when(a.created_at))).join('')||empty('No audit events')}</div>`;
+ ${teacherData?`<div class="section-head"><h2>Teachers & invitations</h2>${button('+ Invite teacher','new-teacher-invite','primary')}</div>
+ <div class="card"><h3>Active teachers (${teachers.length})</h3>${teachers.map(t=>`<div class="list-row"><div><strong>${esc(t.name)}</strong><p class="muted small">${esc(t.email)}</p></div>${pill('active')}</div>`).join('')||empty('No teachers yet','Invite a teacher by email. They choose their own password using an expiring link.')}
+ <h3 style="margin-top:18px">Recent invitations</h3>
+ ${teacherData.invitations.map(i=>`<div class="list-row"><div><strong>${esc(i.name)}</strong><p class="muted tiny">${esc(i.email)} · Expires ${when(i.expires_at)}</p></div>${pill(i.accepted_at?'accepted':new Date(i.expires_at)<=new Date()?'expired':'pending')}</div>`).join('')||empty('No invitations sent yet')}</div>
+ <div class="card"><h3>Assign teacher to an existing class</h3><p class="muted small">Teachers only see the classes assigned to them. You may also assign a teacher email when creating a new class.</p>
+ ${teachers.length&&teacherData.classes.length?`<form data-form="assign-teacher"><div class="field"><label>Class</label><select name="class_id" required>${teacherData.classes.map(cl=>`<option value="${esc(cl.id)}">${esc(cl.title)}${cl.teacher_name?' · '+esc(cl.teacher_name):''}</option>`).join('')}</select></div>
+ <div class="field"><label>Teacher</label><select name="teacher_id" required>${teachers.map(t=>`<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.email)})</option>`).join('')}</select></div>
+ <button class="btn primary" type="submit">Assign teacher to class</button></form>`:notice(teachers.length?'Create a class first to assign a teacher.':'Invite a teacher and have them activate their account before assigning a class.','warn')}</div>`:''}
+<div class="section-head"><h2>Recent audit events</h2></div><div class="card">${audits.slice(0,30).map(a=>rowCard('◷',a.event,(a.actor||'System')+' · '+when(a.created_at))).join('')||empty('No audit events')}</div>`;
 }
 async function pageOffline(dest){
  const packs=await getAll('packs');
@@ -389,6 +403,14 @@ async function openWorkspace(){
  <form data-form="new-workspace">${field('Workspace name','name','text','','required')}
  <div class="field"><label>Organisation type</label><select name="kind"><option value="educator">Independent educator</option><option value="school">School</option><option value="university">University / college</option><option value="coaching">Coaching institution</option></select></div>
  <button class="btn primary" type="submit">Create workspace</button></form>`);
+}
+function openTeacherInvitation(){
+ if(!isSuperadmin())throw Error('Super Admin access required');
+ openModal(`<h2>Invite teacher</h2><p class="muted small">The invitation will be emailed to this teacher. They can set their password and join only the selected workspace. The link expires after 48 hours.</p>
+ <form data-form="invite-teacher">
+ ${field('Teacher name','name','text','','required autocomplete="name"')}
+ ${field('Teacher email','email','email','','required autocomplete="email"')}
+ <button class="btn primary" type="submit">Send teacher invitation</button></form>`);
 }
 async function openCreateClass(){
  openModal(`<h2>Create class</h2><p class="muted small">Teachers must belong to this workspace. Leave the optional email blank to assign yourself.</p><form data-form="new-class">
@@ -544,6 +566,7 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='quick-session'){await openCreateSession(arg);return}
   if(action==='new-session'){await openCreateSession();return}
   if(action==='new-workspace'){await openWorkspace();return}
+  if(action==='new-teacher-invite'){openTeacherInvitation();return}
   if(action==='new-class'){await openCreateClass();return}
   if(action==='new-learner'){await openCreateLearner();return}
   if(action==='new-role'){await openCreateRole();return}
@@ -603,6 +626,14 @@ async function handleSubmit(evt){const form=evt.target.closest('form[data-form]'
   if(name==='new-session'){result=await api(`/api/workspaces/${state.wid}/sessions`,{method:'POST',body:v});closeModal();toast('Session created');await showSession(result.id);return}
   if(name==='new-role'){v.permissions=[...form.querySelectorAll('input[name=permission]:checked')].map(x=>x.value);await api(`/api/workspaces/${state.wid}/roles/drafts`,{method:'POST',body:v});closeModal();toast('Role draft submitted for publication');await render();return}
   if(name==='assign-role'){await api(`/api/workspaces/${state.wid}/roles/assign`,{method:'POST',body:v});closeModal();toast('Role assigned');await render();return}
+  if(name==='invite-teacher'){
+    result=await api(`/api/workspaces/${state.wid}/teacher-invitations`,{method:'POST',body:{name:v.name,email:v.email}});
+    closeModal();toast(result.message);await render();return;
+  }
+  if(name==='assign-teacher'){
+    result=await api(`/api/workspaces/${state.wid}/classes/${encodeURIComponent(v.class_id)}/assign-teacher`,{method:'POST',body:{teacher_id:v.teacher_id}});
+    toast(result.message);await render();return;
+  }
   if(name==='settings'){await api(`/api/workspaces/${state.wid}/settings`,{method:'POST',body:v});toast('Settings saved');await render();return}
    if(name==='attendance-amend'){await api(`/api/attendance/${v.session_id}/${v.learner_id}/amend`,{method:'POST',body:{status:v.status,reason:v.reason}});closeModal();toast('Audited correction saved');await showSession(v.session_id);return}
   if(name==='review-selfie'){await api(`/api/selfie-checkins/${v.checkin_id}/review`,{method:'POST',body:{decision:v.decision,reason:v.reason}});closeModal();toast('Selfie review recorded');if(state.page==='simple-session')await render();else await showSession(state.selectedSession);return}
