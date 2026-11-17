@@ -9,8 +9,7 @@ import asyncio
 import base64
 import binascii
 import html
-import urllib.request
-import urllib.error
+import httpx
 import hashlib
 import hmac
 import io
@@ -146,42 +145,43 @@ class ResendDeliveryError(RuntimeError):
 
 
 def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
-    """Resend HTTPS API; never log credentials, recipient addresses or one-time codes."""
+    """Resend HTTPS API using httpx, with safe, structured diagnostics."""
     if not EMAIL_ENABLED:
         error('Email delivery is not configured', 503)
-    payload = json.dumps({
+    payload = {
         'from': EMAIL_FROM,
         'to': [recipient],
         'subject': subject,
         'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
                 '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\\n', '<br>') + '</p>'
                 '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
-    }).encode()
-    request = urllib.request.Request(
-        'https://api.resend.com/emails', data=payload,
-        headers={'Authorization': 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json'},
-        method='POST',
-    )
+    }
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            if response.status not in (200, 201, 202):
-                raise ResendDeliveryError('unexpected_response', int(response.status))
-    except urllib.error.HTTPError as exc:
-        # Parse only the provider's structured error type; the raw body could contain PII.
-        kind = 'unknown'
-        try:
-            provider = json.loads(exc.read(2048).decode('utf-8', 'replace'))
-            candidate = provider.get('name') or provider.get('code')
-            if isinstance(candidate, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', candidate):
-                kind = candidate
-        except (ValueError, UnicodeError, AttributeError, TypeError):
-            pass
-        logging.warning('resend_send_rejected http_status=%s provider_type=%s', exc.code, kind)
-        raise ResendDeliveryError('provider_rejected', int(exc.code), kind) from None
-    except (urllib.error.URLError, TimeoutError):
+        with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
+            response = client.post(
+                'https://api.resend.com/emails',
+                headers={'Authorization': 'Bearer ' + RESEND_API_KEY,
+                         'Content-Type': 'application/json',
+                         'Accept': 'application/json'},
+                json=payload,
+            )
+    except (httpx.RequestError, TimeoutError):
         logging.warning('resend_send_network_error')
         raise ResendDeliveryError('network_error') from None
-
+    if response.status_code not in (200, 201, 202):
+        provider_type = 'unknown'
+        try:
+            provider = response.json()
+            if isinstance(provider, dict):
+                candidate = provider.get('name') or provider.get('code')
+                if isinstance(candidate, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', candidate):
+                    provider_type = candidate
+        except (ValueError, TypeError):
+            pass
+        logging.warning('resend_send_rejected http_status=%s provider_type=%s response_type=%s',
+                        response.status_code, provider_type,
+                        response.headers.get('content-type', 'unknown').split(';')[0][:35])
+        raise ResendDeliveryError('provider_rejected', response.status_code, provider_type)
 async def issue_email_code(recipient: str, purpose: str, ip: str) -> None:
     if not EMAIL_ENABLED:
         error('Email delivery is not configured', 503)
