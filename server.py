@@ -148,12 +148,17 @@ def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
     """Resend HTTPS API using httpx, with safe, structured diagnostics."""
     if not EMAIL_ENABLED:
         error('Email delivery is not configured', 503)
+    safe_body=html.escape(message)
+    # Make only the short-lived, email-only teacher invitation URL clickable.
+    safe_body=re.sub(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/join#token=[A-Za-z0-9_-]{30,200}',
+                     lambda m: '<a href="'+m.group(0)+'">Accept teacher invitation</a>',safe_body)
     payload = {
+        'text': message,
         'from': EMAIL_FROM,
         'to': [recipient],
         'subject': subject,
         'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
-                '<h2 style="color:#102a43">AttendEase</h2><p>' + html.escape(message).replace('\\n', '<br>') + '</p>'
+                '<h2 style="color:#102a43">AttendEase</h2><p>' + safe_body.replace('\\n', '<br>') + '</p>'
                 '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
     }
     try:
