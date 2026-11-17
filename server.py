@@ -144,22 +144,69 @@ class ResendDeliveryError(RuntimeError):
         self.provider_type = provider_type
 
 
+def branded_email_html(subject: str, message: str) -> str:
+    """Accessible, email-client-friendly AttendEase transactional templates."""
+    esc = html.escape
+    brand = '#142b39'
+    safe_message = esc(message).replace('\\n', '<br>')
+    otp_match = re.search(r'\\b(\\d{6})\\b', message) if ('code' in subject.lower()) else None
+    invite_match = re.search(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/join#token=[A-Za-z0-9_-]{30,200}', message)
+    if invite_match and 'invited to teach' in subject.lower():
+        person = message.split(', you have been invited', 1)[0].strip()
+        workspace_match = re.search(r'invited to join (.+?) as a teacher on AttendEase', message)
+        workspace = workspace_match.group(1) if workspace_match else 'your workspace'
+        detail = (
+            '<div style="text-align:center;color:#76919a;font-family:Georgia,serif;font-size:13px;letter-spacing:4px">YOU ARE</div>'
+            '<div style="text-align:center;color:#142b39;font-family:Georgia,serif;font-size:42px;letter-spacing:5px;margin:8px 0 25px">INVITED</div>'
+            '<div style="text-align:center;font-size:16px;line-height:1.75;color:#344753">'
+            'Hello ' + esc(person) + ',<br>You have been invited to teach in<br>'
+            '<strong>' + esc(workspace) + '</strong> on AttendEase.</div>'
+            '<div style="text-align:center;margin:35px 0"><a href="' + esc(invite_match.group(0), quote=True) +
+            '" style="display:inline-block;background:#497762;color:#ffffff;text-decoration:none;border-radius:7px;padding:16px 30px;font-weight:700">Accept teacher invitation</a></div>'
+            '<div style="text-align:center;color:#647681;font-size:13px;line-height:1.7">Create your account password using the secure link above.<br>'
+            'This invitation expires in <strong>48 hours</strong> and grants access only to the named workspace.</div>'
+        )
+    elif otp_match:
+        code = otp_match.group(1)
+        purpose = 'Classroom verification' if 'classroom' in subject.lower() else ('Password reset' if 'password' in subject.lower() else 'Account verification')
+        mins = '5' if 'classroom' in subject.lower() else '10'
+        detail = (
+            '<div style="text-align:center;font-size:56px;margin:9px 0 18px" aria-hidden="true">🔒</div>'
+            '<h1 style="font-size:27px;line-height:1.2;text-align:center;color:#102635;margin:12px 0 15px">Your one-time password</h1>'
+            '<div style="text-align:center;font-size:15px;line-height:1.7;color:#465965;margin-bottom:29px">'
+            + esc(purpose) + ' for AttendEase. Use the code below to continue.</div>'
+            '<div style="background:#edf2f1;border-radius:10px;padding:23px 10px;text-align:center;font-family:Arial,sans-serif;'
+            'font-size:38px;font-weight:800;letter-spacing:9px;color:#132a39">' + esc(code) + '</div>'
+            '<p style="text-align:center;font-size:14px;color:#637480;line-height:1.7;margin-top:26px">'
+            'This code expires in <strong>' + mins + ' minutes</strong>.<br>Never share it with anyone.</p>'
+        )
+    else:
+        detail = '<h1 style="text-align:center;color:#142b39;font-size:24px">' + esc(subject) + '</h1><p style="color:#465965;line-height:1.7">' + safe_message + '</p>'
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1"></head>'
+        '<body style="margin:0;padding:25px 12px;background:#edf2f3;font-family:Arial,Helvetica,sans-serif;color:#142b39">'
+        '<div style="max-width:600px;margin:auto;background:white;border:1px solid #e1e8e9">'
+        '<div style="background:' + brand + ';padding:28px 20px;text-align:center;color:#ffffff;font-weight:800;font-size:29px">'
+        '▦ AttendEase</div>'
+        '<div style="padding:52px 38px 48px">' + detail + '</div>'
+        '<div style="border-top:1px solid #e5eaed;margin:0 35px;padding:23px 0 32px;text-align:center;'
+        'color:#7b8b94;font-size:12px;line-height:1.7">'
+        'This is a transactional message from AttendEase.<br>If you did not request it, you may ignore this email.'
+        '</div></div></body></html>'
+    )
+
+
 def deliver_email_sync(recipient: str, subject: str, message: str) -> None:
     """Resend HTTPS API using httpx, with safe, structured diagnostics."""
     if not EMAIL_ENABLED:
         error('Email delivery is not configured', 503)
-    safe_body=html.escape(message)
-    # Make only the short-lived, email-only teacher invitation URL clickable.
-    safe_body=re.sub(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/join#token=[A-Za-z0-9_-]{30,200}',
-                     lambda m: '<a href="'+m.group(0)+'">Accept teacher invitation</a>',safe_body)
     payload = {
         'text': message,
         'from': EMAIL_FROM,
         'to': [recipient],
         'subject': subject,
-        'html': '<div style="font-family:system-ui,sans-serif;max-width:540px;margin:auto;padding:32px">'
-                '<h2 style="color:#102a43">AttendEase</h2><p>' + safe_body.replace('\\n', '<br>') + '</p>'
-                '<p style="color:#5f6c76;font-size:12px">If you did not request this, ignore this message.</p></div>',
+        'html': branded_email_html(subject, message),
     }
     try:
         with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
