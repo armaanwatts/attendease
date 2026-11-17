@@ -1605,6 +1605,27 @@ async def create_session(wid:str,req:Request):
         return {'id':sid}
 
 
+@app.post('/api/sessions/{sid}/stop')
+def stop_attendance(sid: str, req: Request):
+    """Stop new QR check-ins now; preserve submissions for review and manual marking."""
+    with db() as c:
+        user, sess = require_session(req, c, sid, 'session.manage')
+        check_workspace_writable(c, sess['workspace_id'])
+        if sess['state'] == 'closed':
+            return {'ok': True, 'already_stopped': True, 'message': 'Attendance is already stopped.'}
+        if sess['state'] not in ('open', 'scheduled'):
+            error('This attendance session cannot be stopped.', 409)
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            c.execute("UPDATE class_sessions SET state='closed' WHERE id=? AND state IN ('open','scheduled')", (sid,))
+            audit(c, sess['workspace_id'], user['id'], 'session.stopped', {'session_id': sid, 'previous_state': sess['state']})
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+        return {'ok': True, 'message': 'Attendance stopped. New check-ins are disabled; existing submissions remain available for review.'}
+
+
 @app.delete('/api/sessions/{sid}')
 def delete_empty_attendance_session(sid:str,req:Request):
     """Remove a mistaken attendance window from the timetable without losing any history."""
@@ -2144,6 +2165,9 @@ def require_ticket(c,token:str):
     ticket=one(c,'SELECT * FROM checkin_tickets WHERE id=?',(parts[1],))
     if not ticket or ticket['used_at'] or parse_time(ticket['expires_at'])<datetime.now(timezone.utc):
         error('This check-in link has expired or was already used.',410)
+    session=one(c,'SELECT state,ends_at FROM class_sessions WHERE id=?',(ticket['session_id'],))
+    if not session or session['state'] not in ('open','scheduled') or datetime.now(timezone.utc)>parse_time(session['ends_at']):
+        error('Attendance was stopped by the teacher or the session has ended.',410)
     return ticket
 
 
