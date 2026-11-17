@@ -40,6 +40,11 @@ function workspace(){return state.me?.workspaces?.find(w=>w.id===state.wid)}
 function openModal(html){const m=document.createElement('div');m.className='modal-backdrop';m.innerHTML=`<div class="modal" role="dialog" aria-modal="true"><div class="actions right" style="justify-content:end"><button class="btn ghost" data-click="close-modal" aria-label="Close">✕</button></div>${html}</div>`;document.body.append(m);return m}
 function closeModal(){document.querySelector('.modal-backdrop')?.remove()}
 function button(label,click,extra=''){return `<button class="btn ${extra}" data-click="${esc(click)}">${label}</button>`}
+function reviewSelfieImage(item){
+  if(!item.photo_available)return notice('This selfie has expired or was deleted under the photo-retention policy. Use the manual attendance process if needed.','warn');
+  // Image endpoint enforces teacher/class scope and sends private, no-store responses.
+  return `<div class="center" style="margin:14px 0"><img src="/api/selfie-checkins/${encodeURIComponent(item.id)}/photo" alt="Private student check-in selfie" style="display:block;max-width:100%;max-height:52vh;object-fit:contain;margin:auto;border-radius:12px"></div>`;
+}
 function field(label,name,type='text',value='',extra=''){return `<div class="field"><label for="${esc(name)}">${esc(label)}</label><input id="${esc(name)}" name="${esc(name)}" type="${esc(type)}" value="${esc(value)}" ${extra}></div>`}
 function markDirty(){/* Reserved for unsaved-form reminders. */}
 function saveSnapshot(){localStorage.setItem('ae_snapshot',JSON.stringify(state.me))}
@@ -216,7 +221,7 @@ async function pageSimpleSession(dest){
  `<p class="muted small">Students must verify the code sent to their uniquely assigned email before their camera opens. Only aggregate numbers appear on the projector.</p>`+
  `${active&&p.qr_available?`<div class="center" style="margin:18px 0"><img id="session-inline-qr" class="qr-img" alt="Rotating attendance QR for this session" src="/api/sessions/${encodeURIComponent(sid)}/student-qr.png?v=${Math.floor(Date.now()/30000)}"><p id="session-inline-qr-clock" class="muted small">QR rotates every 30 seconds</p></div>`+button(p.enabled?'Display live QR on projector':'Preview rotating QR on projector',`projector:${sid}`,'primary'):notice('The QR becomes available during the scheduled start and stop times.','warn')}`+
  `${active&&!p.enabled?notice(!p.email_configured?'QR preview only: Resend email delivery is not configured. Students cannot complete a check-in.':'QR preview only: student check-in and selfie collection are disabled. No attendance will be recorded by scanning this code.','warn'):''}`+
- `</div><div class="section-head"><h2>Check-ins</h2></div><div class="card">${(await api(`/api/sessions/${sid}/selfie-checkins`)).items.map(v=>`<div class="list-row"><div><strong>${esc(v.name)}</strong><p class="small muted">${esc(v.student_code)} · ${esc(v.status)}</p></div>${v.status==='flagged'?button('Review',`simple-review:${v.id}`,'outline'):pill(v.status)}</div>`).join('')||empty('No submissions yet','Once students verify their email and take a selfie, submitted check-ins will appear here.')}</div>`;
+  `</div><div class="section-head"><h2>Submitted selfies</h2></div><div class="card">${(await api(`/api/sessions/${sid}/selfie-checkins`)).items.map(v=>`<div class="list-row"><div><strong>${esc(v.name)}</strong><p class="small muted">${esc(v.student_code)} · ${when(v.created_at)} · ${v.photo_available?'Photo available':'Photo expired/deleted'}</p></div><div class="actions">${pill(v.status)}${v.photo_available?button('View photo',`selfie-photo:${v.id}`,'outline'):''}${!['confirmed','rejected'].includes(v.status)?button('Review',`simple-review:${v.id}`,'primary'):''}</div></div>`).join('')||empty('No submissions yet','Once students verify their email and take a selfie, submitted check-ins will appear here.')}</div>`;
  if(active&&p.qr_available){
   let last=-1;
   const updateInlineQr=()=>{
@@ -491,7 +496,14 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='simple-review'){
     const queue=await api(`/api/sessions/${state.selectedSession}/selfie-checkins`);
     const x=queue.items.find(s=>s.id===arg);if(!x)throw Error('Check-in not found');
-    openModal(`<h2>Review submission</h2><p class="muted small">${esc(x.name)} · ${esc(x.student_code)}</p><button class="btn outline" data-click="selfie-photo:${esc(x.id)}">View private selfie</button><form data-form="review-selfie"><input type="hidden" name="checkin_id" value="${esc(x.id)}"><div class="field"><label>Decision</label><select name="decision"><option value="confirm">Confirm</option><option value="reject">Reject</option><option value="flag">Keep flagged</option></select></div><div class="field"><label>Reason</label><textarea name="reason" required minlength="4" maxlength="400"></textarea></div><button class="btn primary">Save decision</button></form>`);return;
+    if(['confirmed','rejected'].includes(x.status))throw Error('This submission has already been reviewed');
+    openModal(`<h2>Review selfie submission</h2><p class="muted small">${esc(x.name)} · ${esc(x.student_code)} · ${esc(x.status)}</p>
+      ${reviewSelfieImage(x)}
+      <p class="muted small">Review the image before making a decision. A selfie alone does not prove classroom presence.</p>
+      <form data-form="review-selfie"><input type="hidden" name="checkin_id" value="${esc(x.id)}">
+      <div class="field"><label>Decision</label><select name="decision"><option value="confirm">Confirm present</option><option value="flag">Flag for further review</option><option value="reject">Reject submission</option></select></div>
+      <div class="field"><label>Reason</label><textarea name="reason" required minlength="4" maxlength="400" rows="3" placeholder="Document what you checked"></textarea></div><button class="btn primary">Save review</button></form>`);
+    return;
   }
   if(action==='session'){await showSession(arg);return}
   if(action==='attendance-amend'){
@@ -513,8 +525,11 @@ async function handleClick(evt){const b=evt.target.closest('[data-click]');if(!b
   if(action==='selfie-review'){
     const item=await api(`/api/sessions/${state.selectedSession}/selfie-checkins`);
     const sub=item.items.find(x=>x.id===arg);if(!sub)throw Error('Check-in not found');
-    openModal(`<h2>Review selfie submission</h2><p>${esc(sub.name)} · ${esc(sub.student_code)} · ${esc(sub.status)}</p><p class="muted small">Confirm only after checking the student in person. Reject leaves attendance unresolved for manual correction.</p>
-      <form data-form="review-selfie"><input type="hidden" name="checkin_id" value="${esc(arg)}">
+    if(['confirmed','rejected'].includes(sub.status))throw Error('This submission has already been reviewed');
+    openModal(`<h2>Review selfie submission</h2><p class="muted small">${esc(sub.name)} · ${esc(sub.student_code)} · ${esc(sub.status)}</p>
+      ${reviewSelfieImage(sub)}
+      <p class="muted small">Confirm only after checking the student in person. Reject leaves attendance unresolved for manual correction.</p>
+      <form data-form="review-selfie"><input type="hidden" name="checkin_id" value="${esc(sub.id)}">
       <div class="field"><label>Decision</label><select name="decision"><option value="confirm">Confirm present</option><option value="flag">Flag for further review</option><option value="reject">Reject submission</option></select></div>
       <div class="field"><label>Reason</label><textarea name="reason" minlength="4" maxlength="400" required rows="3" placeholder="Document what you checked"></textarea></div><button class="btn primary">Save review</button></form>`);
     return;
